@@ -83,9 +83,11 @@ function manejarMovimiento(fn) {
     try {
       fn(req, res);
     } catch (err) {
-      const { estado = 400, codigo = 'VALIDACION', message: error } = err;
-      if (estado >= 500) console.error(error);
-      res.status(estado).json({ codigo, error });
+      if (err instanceof store.ErrorMovimiento) {
+        return res.status(err.estado).json({ codigo: err.codigo, error: err.message });
+      }
+      console.error('Falló una operación de movimientos', err);
+      res.status(500).json({ codigo: 'ERROR_INTERNO', error: 'No se pudo completar la operación' });
     }
   };
 }
@@ -93,7 +95,7 @@ function manejarMovimiento(fn) {
 function idMovimiento(req) {
   const id = Number(req.params.id);
   if (!/^\d+$/.test(req.params.id) || !Number.isSafeInteger(id) || id < 1) {
-    throw new Error('El ID del movimiento no es válido');
+    throw new store.ErrorValidacion('El ID del movimiento no es válido');
   }
   return id;
 }
@@ -115,19 +117,29 @@ app.post(
   manejarMovimiento((req, res) => {
     const { tipo } = req.body || {};
     if (!['ENTREGA', 'DEVOLUCION', 'CAMBIO'].includes(tipo)) {
-      throw new Error('Tipo debe ser ENTREGA, DEVOLUCION o CAMBIO');
+      throw new store.ErrorValidacion('Tipo debe ser ENTREGA, DEVOLUCION o CAMBIO');
     }
 
-    let herramientas = req.body.herramientas || [];
-    if (!Array.isArray(herramientas)) throw new Error('La lista de herramientas no es válida');
+    const camposTexto = tipo === 'ENTREGA'
+      ? ['empleado', 'cedula', 'departamento', 'responsable', 'observaciones', 'codigoEmpleado', 'declaracion']
+      : ['responsable', 'observaciones'];
+    for (const campo of camposTexto) {
+      const valor = req.body[campo];
+      if (valor != null && typeof valor !== 'string') {
+        throw new store.ErrorValidacion(`El campo ${campo} debe ser texto`);
+      }
+    }
+
+    let herramientas = req.body.herramientas ?? [];
+    if (!Array.isArray(herramientas)) throw new store.ErrorValidacion('La lista de herramientas no es válida');
     if (tipo === 'ENTREGA') {
       // En una entrega los datos se escriben a mano; en una devolucion o un cambio
       // salen de la entrega elegida, y de validarlos se encarga la capa de datos.
-      if (!req.body.empleado || !String(req.body.empleado).trim()) {
-        throw new Error('Falta el nombre del empleado');
+      if (!req.body.empleado?.trim()) {
+        throw new store.ErrorValidacion('Falta el nombre del empleado');
       }
       herramientas = herramientas.filter((h) => h && String(h.descripcion || '').trim());
-      if (herramientas.length === 0) throw new Error('Agregue al menos una herramienta');
+      if (herramientas.length === 0) throw new store.ErrorValidacion('Agregue al menos una herramienta');
     }
 
     const mov = store.crearYActivar({ ...req.body, herramientas });

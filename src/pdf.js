@@ -20,6 +20,7 @@
 const fs = require('fs');
 const path = require('path');
 const PDFDocument = require('pdfkit');
+const { validarPng } = require('./png');
 const { FIRMAS_DIR } = require('./db');
 
 const AZUL = '#1f4e78';
@@ -105,15 +106,20 @@ function construirPdf(grupo, res) {
   function firma(archivo, x, yy, ancho, pie) {
     doc.roundedRect(x, yy, ancho, ALTO_FIRMA, 6).lineWidth(0.7).strokeColor(LINEA).stroke();
     const ruta = archivo ? path.join(FIRMAS_DIR, archivo) : null;
-    if (ruta && fs.existsSync(ruta)) {
+    let imagen = false;
+    if (ruta) {
       try {
-        doc.image(ruta, x + 7, yy + 6, {
+        const png = fs.readFileSync(ruta);
+        validarPng(png, true);
+        doc.image(png, x + 7, yy + 6, {
           fit: [ancho - 14, ALTO_FIRMA - 12], align: 'center', valign: 'center',
         });
-      } catch (err) {
+        imagen = true;
+      } catch {
         // Un PNG ilegible no debe tumbar el comprobante entero.
       }
-    } else {
+    }
+    if (!imagen) {
       doc.font('Helvetica-Oblique').fontSize(8).fillColor(TENUE);
       doc.text('Sin firma', x, yy + ALTO_FIRMA / 2 - 4, { width: ancho, align: 'center', lineBreak: false });
     }

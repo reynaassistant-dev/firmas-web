@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { spawn } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const { once } = require('node:events');
 const fs = require('node:fs/promises');
 const os = require('node:os');
@@ -21,7 +21,7 @@ const firmas = { firmaEmpleado: firma, firmaResponsable: firma };
 const rapida = {
   tipo: 'ENTREGA',
   empleado: 'Empleado sintético rápido',
-  herramientas: [{ descripcion: 'Martillo sintético' }],
+  herramientas: [{ descripcion: 'Martillo sintético', cantidad: '1' }],
 };
 const detallada = {
   tipo: 'ENTREGA',
@@ -35,8 +35,8 @@ const detallada = {
   observaciones: 'Observación general de prueba',
   herramientas: [
     { descripcion: 'Taladro sintético', cantidad: '2', estado: 'Bueno', observaciones: 'Línea de prueba' },
-    { descripcion: 'Pinza sintética', estado: 'Mantenimiento' },
-    { descripcion: 'Llave sintética', estado: 'Regular' },
+    { descripcion: 'Pinza sintética', cantidad: 1, estado: 'Mantenimiento' },
+    { descripcion: 'Llave sintética', cantidad: 1, estado: 'Regular' },
   ],
 };
 
@@ -71,7 +71,7 @@ async function conServidor(datos, ejecutar, clave = '', preparar = '') {
     const base = `http://127.0.0.1:${puerto}`;
     await ejecutar((ruta, opciones) => fetch(base + ruta, {
       signal: AbortSignal.timeout(10_000), ...opciones,
-    }));
+    }), () => errores);
   } finally {
     hijo.kill();
     await cerrado;
@@ -123,6 +123,11 @@ test('Contrato actual desde una base vacía', async (t) => {
 
     const invalida = await json(pedir, '/api/movimientos', 400, post({ tipo: 'ENTREGA' }));
     assert.match(invalida.error, /nombre del empleado/);
+
+    const tipoInvalido = await json(pedir, '/api/movimientos', 400,
+      post({ ...rapida, empleado: { valor: 'Sintético' } }));
+    assert.equal(tipoInvalido.codigo, 'VALIDACION');
+    assert.match(tipoInvalido.error, /empleado debe ser texto/);
 
     const altas = await Promise.all([
       pedir('/api/movimientos', post(rapida)), pedir('/api/movimientos', post(rapida)),
@@ -206,7 +211,7 @@ test('Contrato actual desde una base vacía', async (t) => {
       ...gestion, tipo: 'CAMBIO',
       herramientas: [
         { id: 2, sentido: 'devuelve' },
-        { descripcion: 'Repuesto sintético', sentido: 'recibe', estado: 'Excelente' },
+        { descripcion: 'Repuesto sintético', sentido: 'recibe', cantidad: 1, estado: 'Excelente' },
       ],
     };
     const duplicado = { ...cambio, herramientas: [...cambio.herramientas, cambio.herramientas[0]] };
@@ -391,8 +396,14 @@ test('Fallo al guardar el segundo PNG y reinicio durante la publicación', async
   assert.equal(restos.filter((nombre) => nombre.endsWith('.png')).length, 1);
   assert.equal(revisarBase(datos).at(-1).estado, 'esperando');
 
-  await conServidor(datos, async (pedir) => {
+  await conServidor(datos, async (pedir, registro) => {
     assert.deepEqual((await fs.readdir(imagenes)).sort(), publicadas);
+    const cuarentena = path.join(datos, 'firmas-cuarentena');
+    const [lote] = await fs.readdir(cuarentena);
+    const huerfana = restos.find((nombre) => nombre.endsWith('.png'));
+    assert.deepEqual(await fs.readdir(path.join(cuarentena, lote)), [huerfana]);
+    assert.deepEqual(await fs.readFile(path.join(cuarentena, lote, huerfana)), png);
+    assert.ok(registro().includes(huerfana));
     assert.equal((await json(pedir, `/api/movimientos/${pendiente.id}/estado`)).estado, 'esperando');
     for (const nombre of publicadas) {
       const respuesta = await pedir('/firmas/' + nombre);
@@ -400,5 +411,271 @@ test('Fallo al guardar el segundo PNG y reinicio durante la publicación', async
       assert.deepEqual(Buffer.from(await respuesta.arrayBuffer()), png);
     }
     assert.equal((await firmar(pedir, pendiente.id)).estado, 'firmado');
+  });
+});
+
+async function temporal(t) {
+  const datos = await fs.mkdtemp(path.join(os.tmpdir(), 'firmas-pr20-'));
+  t.after(() => fs.rm(datos, { recursive: true, force: true }));
+  return datos;
+}
+
+const pngInvalidos = {
+  'sin IDAT': 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAElFTkSuQmCC',
+  'IDAT sin zlib': 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVRubyBlcyB6bGliUnZWnQAAAABJRU5ErkJggg==',
+  'IDAT demasiado corto': 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC',
+};
+
+for (const [caso, base64] of Object.entries(pngInvalidos)) {
+  test(`Rechaza la firma ${caso} y permite descargar el PDF tras reintentar`, async (t) => {
+    const datos = await temporal(t);
+    await conServidor(datos, async (pedir) => {
+      const mov = await alta(pedir, rapida);
+      const respuesta = await pedir(`/api/movimientos/${mov.id}/firmar`, post({
+        ...firmas, firmaEmpleado: 'data:image/png;base64,' + base64,
+      }));
+      // Si hay una regresión, reproducir también la descarga con el archivo guardado.
+      if (respuesta.status === 200) {
+        const pdf = await pedir(`/api/entregas/${mov.id}/pdf`).catch(() => null);
+        await pdf?.arrayBuffer().catch(() => {});
+      }
+      assert.equal(respuesta.status, 400);
+      assert.equal((await respuesta.json()).codigo, 'VALIDACION');
+      assert.equal((await json(pedir, `/api/movimientos/${mov.id}/estado`)).estado, 'esperando');
+      assert.deepEqual(await fs.readdir(path.join(datos, 'firmas')), []);
+      await comprobarArchivos(pedir, await firmar(pedir, mov.id));
+    });
+  });
+}
+
+for (const caso of ['base ausente', 'copia sin WAL', 'respaldo anterior']) {
+  test(`Conserva los PNG al arrancar con ${caso}`, async (t) => {
+    const datos = await temporal(t);
+    const origen = path.join(datos, 'origen');
+    const destino = path.join(datos, 'destino');
+    const imagenes = path.join(destino, 'firmas');
+    const dbOrigen = path.join(origen, 'firmas.db');
+    const dbDestino = path.join(destino, 'firmas.db');
+    await fs.mkdir(imagenes, { recursive: true });
+
+    let anterior;
+    let reciente;
+    await conServidor(origen, async (pedir) => {
+      anterior = await firmar(pedir, (await alta(pedir, rapida)).id);
+      const db = new Database(dbOrigen);
+      try {
+        assert.equal(db.pragma('wal_checkpoint(TRUNCATE)')[0].busy, 0);
+        if (caso === 'respaldo anterior') await fs.copyFile(dbOrigen, dbDestino);
+        reciente = await firmar(pedir, (await alta(pedir, rapida)).id);
+        assert.ok((await fs.stat(dbOrigen + '-wal')).size > 0);
+        if (caso === 'copia sin WAL') await fs.copyFile(dbOrigen, dbDestino);
+      } finally {
+        db.close();
+      }
+    });
+
+    const referenciadas = caso === 'base ausente' ? [] : [anterior.firma_empleado, anterior.firma_responsable];
+    const sinReferencia = [anterior, reciente].flatMap((m) => [m.firma_empleado, m.firma_responsable])
+      .filter((nombre) => !referenciadas.includes(nombre));
+    await fs.cp(path.join(origen, 'firmas'), imagenes, { recursive: true });
+    await fs.writeFile(path.join(imagenes, '3-empleado.png'), png);
+    await fs.writeFile(path.join(imagenes, '.3-empleado.png.tmp'), png);
+    const tmp = '.' + reciente.firma_empleado + '.tmp';
+    await fs.writeFile(path.join(imagenes, tmp), 'parcial');
+
+    await conServidor(destino, async (pedir, registro) => {
+      assert.deepEqual((await fs.readdir(imagenes)).sort(),
+        ['3-empleado.png', '.3-empleado.png.tmp', ...referenciadas].sort());
+      assert.deepEqual(await fs.readFile(path.join(imagenes, '3-empleado.png')), png);
+      const cuarentena = path.join(destino, 'firmas-cuarentena');
+      const [lote] = await fs.readdir(cuarentena);
+      assert.deepEqual((await fs.readdir(path.join(cuarentena, lote))).sort(), sinReferencia.sort());
+      for (const nombre of sinReferencia) {
+        assert.deepEqual(await fs.readFile(path.join(cuarentena, lote, nombre)), png);
+        assert.ok(registro().includes(nombre));
+        assert.equal((await pedir('/firmas/' + nombre)).status, 404);
+      }
+      for (const nombre of referenciadas) {
+        const respuesta = await pedir('/firmas/' + nombre);
+        assert.equal(respuesta.status, 200);
+        assert.deepEqual(Buffer.from(await respuesta.arrayBuffer()), png);
+      }
+    });
+  });
+}
+
+test('SQLite devuelve 500 y registra tanto el bloqueo como el fallo al confirmar', async (t) => {
+  const datos = await temporal(t);
+  await conServidor(datos, async (pedir, registro) => {
+    const mov = await alta(pedir, rapida);
+    const db = new Database(path.join(datos, 'firmas.db'));
+    const comprobarFallo = async (codigoSQLite) => {
+      assert.deepEqual(await firmar(pedir, mov.id, firmas, 500), {
+        codigo: 'ERROR_INTERNO', error: 'No se pudo completar la operación',
+      });
+      assert.match(registro(), codigoSQLite);
+      assert.equal((await json(pedir, `/api/movimientos/${mov.id}/estado`)).estado, 'esperando');
+      assert.deepEqual(await fs.readdir(path.join(datos, 'firmas')), []);
+    };
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      await comprobarFallo(/SQLITE_BUSY/);
+      db.exec('ROLLBACK');
+      db.exec(`CREATE TRIGGER simular_fallo BEFORE UPDATE OF firma_empleado ON movimientos
+        BEGIN SELECT RAISE(ABORT, 'Fallo sintético de escritura'); END;`);
+      await comprobarFallo(/SQLITE_CONSTRAINT_TRIGGER/);
+      db.exec('DROP TRIGGER simular_fallo');
+      assert.equal((await firmar(pedir, mov.id)).estado, 'firmado');
+    } finally {
+      db.close();
+    }
+  }, '', `require('./src/db').db.pragma('busy_timeout = 50');`);
+});
+
+test('Valida las cantidades nuevas de ENTREGA y CAMBIO', async (t) => {
+  const datos = await temporal(t);
+  await conServidor(datos, async (pedir) => {
+    const entrega = await firmar(pedir, (await alta(pedir, rapida)).id);
+    const cambio = {
+      tipo: 'CAMBIO', entregaId: entrega.id,
+      herramientas: [{ id: 1, sentido: 'devuelve' }],
+    };
+    for (const cantidad of [null, '', '0', 0, -1, 1.5, '1.5', '1e2', true, [1], 'texto']) {
+      const herramienta = { descripcion: 'Llave sintética', cantidad };
+      for (const cuerpo of [
+        { ...rapida, herramientas: [herramienta] },
+        { ...cambio, herramientas: [...cambio.herramientas, { ...herramienta, sentido: 'recibe' }] },
+      ]) {
+        const respuesta = await json(pedir, '/api/movimientos', 400, post(cuerpo));
+        assert.equal(respuesta.codigo, 'VALIDACION');
+        assert.match(respuesta.error, /cantidad/);
+      }
+    }
+    const omitida = await alta(pedir, { ...rapida, herramientas: [{ descripcion: 'Llave sintética' }] });
+    assert.equal(omitida.herramientas[0].cantidad, '1');
+    await cancelar(pedir, omitida.id);
+    assert.equal((await alta(pedir, {
+      ...cambio,
+      herramientas: [...cambio.herramientas, { descripcion: 'Llave sintética', cantidad: 2, sentido: 'recibe' }],
+    })).herramientas[1].cantidad, '2');
+  });
+});
+
+test('Historial de 25bab92 conserva datos y añade únicamente campos derivados', async (t) => {
+  const datos = await temporal(t);
+  let fuente;
+  try {
+    fuente = execFileSync('git', ['show', '25bab92:src/db.js'], { cwd: raiz, stdio: ['ignore', 'pipe', 'ignore'] }).toString();
+  } catch {
+    t.skip('Esta copia no incluye el commit 25bab92');
+    return;
+  }
+  // Ejecuta el módulo real de la revisión antigua sin escribirlo en el checkout.
+  const anterior = JSON.parse(execFileSync(process.execPath, ['-e', `
+    const Module = require('node:module');
+    const fs = require('node:fs');
+    const ruta = require('node:path').resolve('src/db.js');
+    const modulo = new Module(ruta);
+    modulo.filename = ruta;
+    modulo.paths = module.paths;
+    modulo._compile(fs.readFileSync(0, 'utf8'), ruta);
+    const db = modulo.exports;
+    const entrega = db.crearYActivar(${JSON.stringify({
+      ...detallada,
+      herramientas: [
+        { descripcion: 'Llave sintética', cantidad: '0.5' },
+        { descripcion: 'Pinza sintética', cantidad: '-1' },
+      ],
+    })});
+    db.firmar(entrega.id, ${JSON.stringify(firma)}, ${JSON.stringify(firma)});
+    const devolucion = db.crearYActivar({
+      tipo: 'DEVOLUCION', entregaId: entrega.id, herramientas: [{ id: 1 }],
+    });
+    db.cancelar(devolucion.id);
+    db.firmar(devolucion.id, ${JSON.stringify(firma)});
+    const activo = db.crearYActivar(${JSON.stringify(rapida)});
+    process.stdout.write(JSON.stringify({ historial: db.historial(), activo: activo.id }));
+    db.db.close();
+  `], { cwd: raiz, env: { DATA_DIR: datos, TZ: 'America/Bogota' }, input: fuente }));
+  const filas = revisarBase(datos);
+  const imagenes = path.join(datos, 'firmas');
+  const archivos = (await fs.readdir(imagenes)).sort();
+
+  await conServidor(datos, async (pedir) => {
+    const actual = await json(pedir, '/api/historial');
+    const esperado = structuredClone(anterior.historial);
+    const ampliar = (h) => ({
+      ...h, cerradaPor: h.devuelta ? 'DEVOLUCION' : null, llegoEn: null, llegoFecha: null,
+    });
+    for (const grupo of esperado.grupos) {
+      grupo.entrega.herramientas = grupo.entrega.herramientas.map(ampliar);
+      grupo.pendientes = grupo.pendientes.map(ampliar);
+    }
+    assert.notDeepEqual(actual, anterior.historial);
+    assert.deepEqual(actual, esperado);
+    assert.equal((await json(pedir, '/api/activo')).id, anterior.activo);
+    const entrega = actual.grupos.find((g) => g.devoluciones.length).entrega;
+    assert.deepEqual(entrega.herramientas.map((h) => h.cantidad), ['0.5', '-1']);
+    for (const nombre of archivos) {
+      const respuesta = await pedir('/firmas/' + nombre);
+      assert.equal(respuesta.status, 200);
+      assert.deepEqual(Buffer.from(await respuesta.arrayBuffer()), png);
+    }
+  });
+  assert.deepEqual(revisarBase(datos), filas);
+  assert.deepEqual((await fs.readdir(imagenes)).sort(), archivos);
+});
+
+test('Sincroniza archivos antes de renombrar y carpetas antes de confirmar en Linux', async (t) => {
+  const datos = await temporal(t);
+  await conServidor(datos, async (pedir, registro) => {
+    const mov = await alta(pedir, rapida);
+    assert.equal((await firmar(pedir, mov.id)).estado, 'firmado');
+    const esperado = ['SQLite 2', 'fsync temporal', 'fsync temporal', 'renombrado', 'renombrado'];
+    if (process.platform === 'linux') esperado.push('fsync firmas', 'fsync datos');
+    esperado.push('confirmación');
+    assert.deepEqual(registro().trim().split('\n'), esperado);
+  }, '', `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const db = require('./src/db').db;
+    console.error('SQLite ' + db.pragma('synchronous', { simple: true }));
+    db.function('registrar_confirmacion', () => { console.error('confirmación'); });
+    db.exec(\`CREATE TEMP TRIGGER observar BEFORE UPDATE OF firma_empleado ON movimientos
+      BEGIN SELECT registrar_confirmacion(); END;\`);
+    const rutas = new Map();
+    const abrir = fs.openSync;
+    const sincronizar = fs.fsyncSync;
+    const renombrar = fs.renameSync;
+    fs.openSync = function (ruta, ...args) {
+      const descriptor = abrir(ruta, ...args);
+      rutas.set(descriptor, ruta);
+      return descriptor;
+    };
+    fs.fsyncSync = function (descriptor) {
+      const ruta = rutas.get(descriptor);
+      console.error('fsync ' + (ruta === process.env.DATA_DIR ? 'datos' :
+        path.basename(ruta) === 'firmas' ? 'firmas' : 'temporal'));
+      return sincronizar(descriptor);
+    };
+    fs.renameSync = function (...args) {
+      console.error('renombrado');
+      return renombrar(...args);
+    };
+  `);
+});
+
+test('El PDF sigue disponible si una firma ya almacenada está dañada', async (t) => {
+  const datos = await temporal(t);
+  await conServidor(datos, async (pedir) => {
+    const mov = await firmar(pedir, (await alta(pedir, rapida)).id);
+    await fs.writeFile(path.join(datos, 'firmas', mov.firma_empleado),
+      Buffer.from(pngInvalidos['IDAT sin zlib'], 'base64'));
+    const pdf = await pedir(`/api/entregas/${mov.id}/pdf`);
+    assert.equal(pdf.status, 200);
+    const contenido = Buffer.from(await pdf.arrayBuffer()).toString('latin1');
+    assert.ok(contenido.startsWith('%PDF-'));
+    assert.match(contenido, /%%EOF\s*$/);
+    assert.equal((await json(pedir, '/api/salud')).ok, true);
   });
 });

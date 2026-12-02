@@ -24,7 +24,7 @@ elimina sus carpetas temporales al terminar.
 | Base antigua | La migración numera las herramientas, asigna modo rápido y conserva código, fecha, firmas y devolución suelta. |
 | Respaldo y restauración | Con el escritor detenido, se copia toda la carpeta sintética, se restaura en otra ruta y se vuelve a arrancar. Se comparan filas e historial, se comprueban integridad y referencias SQLite y se vuelven a consultar las firmas y exportaciones. |
 | Acceso compartido y SSE | Salud pública, API sin sesión con 401 JSON, redirección de la página de firma, acceso con cookie sintética, latido inicial por SSE local y 429 al agotar los intentos de entrada. |
-| Fallo y reinicio durante la firma | Un error parcial al escribir el segundo PNG deja el turno en espera y limpia el intento. Un reinicio después del primer renombrado limpia el PNG huérfano y el temporal, conserva ambas firmas previas y permite reintentar. |
+| Fallo y reinicio durante la firma | Un error parcial al escribir el segundo PNG deja el turno en espera y limpia el intento. Un reinicio después del primer renombrado aparta el PNG huérfano en cuarentena y borra el temporal, conserva ambas firmas previas y permite reintentar. |
 
 ## Casos pendientes del contrato móvil
 

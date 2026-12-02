@@ -694,6 +694,9 @@ async function enviarGestion(tipo, herramientas) {
       }),
     });
     const datos = await r.json();
+    if (r.status === 409 && datos.codigo === 'MOVIMIENTO_ACTIVO') {
+      throw new Error('Hay un movimiento esperando firma. Para cancelar el turno, abre la recepción rápida (/).');
+    }
     if (!r.ok) throw new Error(datos.error || 'No se pudo enviar');
 
     gestionando = null;

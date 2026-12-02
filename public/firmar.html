@@ -402,7 +402,7 @@ function movimientoYaNoActivo(mov) {
   if (movimiento && movimiento.id !== mov.id) return;
   const aviso = $('#avisoReposo');
   aviso.textContent = 'La firma no se guardó: el movimiento ' + mov.codigo +
-    ' fue cancelado o reemplazado desde el almacén. Si hace falta, el almacenista debe enviarlo de nuevo.';
+    ' fue cancelado desde el almacén. Si hace falta, el almacenista debe enviarlo de nuevo.';
   aviso.classList.remove('oculto');
   clearTimeout(temporizadorAviso);
   temporizadorAviso = setTimeout(() => aviso.classList.add('oculto'), 15000);

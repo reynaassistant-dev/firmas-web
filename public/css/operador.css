@@ -62,7 +62,7 @@
 
 /* ---- espera: mientras la tablet tiene el movimiento ----
    El formulario se bloquea a proposito. Solo puede haber un movimiento activo, y
-   armar otro encima cancela el anterior sin avisar: mejor que no se pueda. */
+   el servidor rechaza otra alta mientras el turno esté ocupado. */
 .zona { position: relative; }
 .velo {
   position: absolute; inset: -6px; z-index: 5;

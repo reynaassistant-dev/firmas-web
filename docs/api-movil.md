@@ -41,9 +41,9 @@ actual permite todas las rutas disponibles.
 
 | Tipo | Campos de entrada |
 | --- | --- |
-| `ENTREGA` (recepción) | `tipo`, `modo` (`rapida` o `detallada`), `empleado` y una o más `herramientas` con `descripcion` no vacía. Enviar `cedula`, `departamento`, `responsable` y `observaciones` generales según lo completado. Cada línea admite `cantidad` (cadena, por defecto `"1"`), `estado` y `observaciones`. La detallada admite `codigoEmpleado` y `declaracion` editable. |
+| `ENTREGA` (recepción) | `tipo`, `modo` (`rapida` o `detallada`), `empleado` y una o más `herramientas` con `descripcion` no vacía. Enviar `cedula`, `departamento`, `responsable` y `observaciones` generales según lo completado. Cada línea admite `cantidad` (entero positivo como número o cadena decimal, por defecto `"1"`), `estado` y `observaciones`. La detallada admite `codigoEmpleado` y `declaracion` editable. |
 | `DEVOLUCION` | `tipo`, `entregaId` de una recepción firmada, `responsable`, `observaciones` y una o más `herramientas` con `id` pendiente, `estado` de regreso y `observaciones` de línea. |
-| `CAMBIO` | Mismos campos de cabecera que devolución. Incluir al menos una línea con `sentido: "devuelve"` y los campos de devolución, y al menos una con `sentido: "recibe"`, `descripcion`, `cantidad`, `estado` y `observaciones`. |
+| `CAMBIO` | Mismos campos de cabecera que devolución. Incluir al menos una línea con `sentido: "devuelve"` y los campos de devolución, y al menos una con `sentido: "recibe"`, `descripcion`, `cantidad` (entero positivo como en ENTREGA), `estado` y `observaciones`. |
 
 El servidor asigna código anual `TRX` o `TRXD` según el modo y numera las líneas
 de recepción desde 1. El modo omitido se normaliza a `rapida`. Una declaración
@@ -100,10 +100,10 @@ cliente web durante la transición. Ejemplo de conflicto:
 | 404 | `NO_ENCONTRADO` | ID o recurso inexistente dentro del alcance autorizado. Actualizar la consulta. |
 | 409 | `MOVIMIENTO_ACTIVO` | Ya hay un turno ocupado. Conservar el borrador y consultar el activo. Esperar a que se resuelva o cancelar por ID con confirmación. |
 | 409 | `ESTADO_INCOMPATIBLE` | Firma incompatible con el estado del movimiento. Consultar el estado por ID y usar el resultado definitivo. |
-
 | 413 | `CUERPO_DEMASIADO_GRANDE` | El cuerpo JSON supera 8 MiB, incluida la codificación base64. Reducir el cuerpo antes de reenviar. |
 | 429 | Sin código estable en `/entrar` | Con clave compartida, tras nueve intentos fallidos por IP en 10 minutos la siguiente solicitud recibe `{"error":"Demasiados intentos. Espere unos minutos."}`. Esperar a que venza la ventana. |
-| 500 | `ERROR_GUARDADO` | Falló la escritura o publicación de un PNG. Consultar el estado por ID antes de reintentar. |
+| 500 | `ERROR_GUARDADO` | Falló la escritura, sincronización o publicación de un PNG. Consultar el estado por ID antes de reintentar. |
+| 500 | `ERROR_INTERNO` | Falló SQLite u ocurrió otro error interno en la operación de movimientos. Consultar el estado por ID antes de reintentar. |
 
 La autorización y sus códigos estables corresponden a #13. El PDF conserva los
 errores del cliente web y una ruta inexistente puede devolver HTML.

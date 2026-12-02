@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { randomUUID } = require('node:crypto');
-const { PNG } = require('pngjs');
+const { validarPng } = require('./png');
 const Database = require('better-sqlite3');
 
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
@@ -21,10 +21,17 @@ class ErrorMovimiento extends Error {
   }
 }
 
+class ErrorValidacion extends ErrorMovimiento {
+  constructor(mensaje) {
+    super(400, 'VALIDACION', mensaje);
+  }
+}
+
 fs.mkdirSync(FIRMAS_DIR, { recursive: true });
 
 const db = new Database(path.join(DATA_DIR, 'firmas.db'));
 db.pragma('journal_mode = WAL');
+db.pragma('synchronous = FULL');
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS movimientos (
@@ -323,6 +330,15 @@ function historial(limite = 200) {
 
 // ---------------------------------------------------------------- operaciones
 
+function cantidadNueva(valor = '1') {
+  const cantidad = typeof valor === 'string' && /^\d+$/.test(valor.trim())
+    ? Number(valor) : valor;
+  if (!Number.isSafeInteger(cantidad) || cantidad < 1) {
+    throw new ErrorValidacion('La cantidad debe ser un número entero de 1 o más');
+  }
+  return String(cantidad);
+}
+
 /**
  * Prepara un movimiento antes de guardarlo.
  *
@@ -334,13 +350,13 @@ function historial(limite = 200) {
  */
 function prepararMovimiento(d) {
   if (d.herramientas != null && !Array.isArray(d.herramientas)) {
-    throw new Error('La lista de herramientas no es válida');
+    throw new ErrorValidacion('La lista de herramientas no es válida');
   }
   if (d.tipo === 'ENTREGA') {
     const herramientas = (d.herramientas || []).map((h, i) => ({
       id: i + 1,
       descripcion: String(h.descripcion || '').trim(),
-      cantidad: String(h.cantidad || '1'),
+      cantidad: cantidadNueva(h.cantidad),
       estado: h.estado || '',
       observaciones: String(h.observaciones || '').trim(),
     }));
@@ -361,9 +377,9 @@ function prepararMovimiento(d) {
 
   // DEVOLUCION y CAMBIO: los dos cuelgan de una recepcion firmada.
   const entrega = obtener(Number(d.entregaId));
-  if (!entrega) throw new Error('Seleccione la recepción que se está devolviendo');
+  if (!entrega) throw new ErrorValidacion('Seleccione la recepción que se está devolviendo');
   if (entrega.tipo !== 'ENTREGA' || entrega.estado !== 'firmado') {
-    throw new Error('El movimiento indicado no es una recepción firmada');
+    throw new ErrorValidacion('El movimiento indicado no es una recepción firmada');
   }
 
   const pendientes = pendientesDe(entrega, atadosFirmados(entrega.id));
@@ -387,7 +403,7 @@ function prepararMovimiento(d) {
   const herramientas = (d.herramientas || []).map((h) => {
     const original = porId.get(Number(h?.id));
     if (!original) {
-      throw new Error(`La herramienta "${h?.descripcion || h?.id || 'sin ID'}" no está pendiente en ${entrega.codigo}`);
+      throw new ErrorValidacion(`La herramienta "${h?.descripcion || h?.id || 'sin ID'}" no está pendiente en ${entrega.codigo}`);
     }
     porId.delete(original.id);
     return {
@@ -398,7 +414,7 @@ function prepararMovimiento(d) {
       observaciones: h.observaciones || '',
     };
   });
-  if (herramientas.length === 0) throw new Error('Marque al menos una herramienta a devolver');
+  if (herramientas.length === 0) throw new ErrorValidacion('Marque al menos una herramienta a devolver');
 
   return { ...d, ...heredado, herramientas };
 }
@@ -423,7 +439,7 @@ function prepararCambio(d, entrega, porId, heredado) {
     if (h && h.sentido === 'devuelve') {
       const original = porId.get(Number(h.id));
       if (!original || vistas.has(original.id)) {
-        throw new Error(`La herramienta "${h.descripcion || h.id}" no está pendiente en ${entrega.codigo}`);
+        throw new ErrorValidacion(`La herramienta "${h.descripcion || h.id}" no está pendiente en ${entrega.codigo}`);
       }
       vistas.add(original.id);
       salen.push({
@@ -436,20 +452,20 @@ function prepararCambio(d, entrega, porId, heredado) {
       });
     } else if (h && h.sentido === 'recibe') {
       const descripcion = String(h.descripcion || '').trim();
-      if (!descripcion) throw new Error('Cada herramienta que se recibe necesita una descripción');
+      if (!descripcion) throw new ErrorValidacion('Cada herramienta que se recibe necesita una descripción');
       entran.push({
         sentido: 'recibe',
         descripcion,
-        cantidad: String(h.cantidad || '1'),
+        cantidad: cantidadNueva(h.cantidad),
         estado: h.estado || '',
         observaciones: String(h.observaciones || '').trim(),
       });
     } else {
-      throw new Error('Cada herramienta de un cambio debe indicar si se devuelve o se recibe');
+      throw new ErrorValidacion('Cada herramienta de un cambio debe indicar si se devuelve o se recibe');
     }
   }
-  if (salen.length === 0) throw new Error('Marque al menos una herramienta que se devuelve');
-  if (entran.length === 0) throw new Error('Agregue al menos una herramienta que se recibe');
+  if (salen.length === 0) throw new ErrorValidacion('Marque al menos una herramienta que se devuelve');
+  if (entran.length === 0) throw new ErrorValidacion('Agregue al menos una herramienta que se recibe');
 
   // Mayor id del grupo: la recepcion y todos sus cambios, tambien los cancelados y
   // el que pudiera estar esperando firma. Un id que no llego a usarse queda como
@@ -529,39 +545,24 @@ function estadoDe(id) {
 }
 
 function leerFirma(dataUrl, quien) {
-  if (!dataUrl) throw new Error(`Falta la firma ${quien}`);
+  if (!dataUrl) throw new ErrorValidacion(`Falta la firma ${quien}`);
   const prefijo = 'data:image/png;base64,';
   if (typeof dataUrl !== 'string' || !dataUrl.startsWith(prefijo)) {
-    throw new Error(`La firma ${quien} debe ser un PNG en base64`);
+    throw new ErrorValidacion(`La firma ${quien} debe ser un PNG en base64`);
   }
   const base64 = dataUrl.slice(prefijo.length);
   const errorTamano = `La firma ${quien} supera el límite de ${FIRMA_MAX_BYTES} bytes`;
-  if (base64.length > Math.ceil(FIRMA_MAX_BYTES / 3) * 4) throw new Error(errorTamano);
+  if (base64.length > Math.ceil(FIRMA_MAX_BYTES / 3) * 4) throw new ErrorValidacion(errorTamano);
   const png = Buffer.from(base64, 'base64');
-  if (png.length > FIRMA_MAX_BYTES) throw new Error(errorTamano);
+  if (png.length > FIRMA_MAX_BYTES) throw new ErrorValidacion(errorTamano);
   if (!png.length || png.toString('base64') !== base64) {
-    throw new Error(`La firma ${quien} debe ser un PNG en base64`);
+    throw new ErrorValidacion(`La firma ${quien} debe ser un PNG en base64`);
   }
 
   try {
-    // Limita las dimensiones antes de descomprimir los píxeles.
-    if (png.readUInt32BE(8) !== 13 || png.toString('ascii', 12, 16) !== 'IHDR' || png[28] !== 0) {
-      throw new Error('Cabecera PNG no admitida');
-    }
-    const ancho = png.readUInt32BE(16);
-    const alto = png.readUInt32BE(20);
-    if (!ancho || !alto || ancho * alto > 8_000_000) throw new Error('Dimensiones fuera de rango');
-    // Un segundo IHDR podría sustituir las dimensiones que acabamos de validar.
-    for (let inicio = 33; inicio + 12 <= png.length;) {
-      const siguiente = inicio + 12 + png.readUInt32BE(inicio);
-      if (siguiente > png.length || png.toString('ascii', inicio + 4, inicio + 8) === 'IHDR') {
-        throw new Error('Bloque PNG no válido');
-      }
-      inicio = siguiente;
-    }
-    PNG.sync.read(png);
+    validarPng(png);
   } catch {
-    throw new Error(`La firma ${quien} debe ser un PNG válido de hasta 8 millones de píxeles`);
+    throw new ErrorValidacion(`La firma ${quien} debe ser un PNG válido de hasta 8 millones de píxeles`);
   }
   return png;
 }
@@ -589,6 +590,15 @@ function guardarArchivo(guardar) {
   }
 }
 
+function sincronizar(ruta, modo) {
+  const archivo = fs.openSync(ruta, modo);
+  try {
+    fs.fsyncSync(archivo);
+  } finally {
+    fs.closeSync(archivo);
+  }
+}
+
 function firmar(id, firmaEmpleado, firmaResponsable) {
   const archivos = [];
   const tx = db.transaction(() => {
@@ -608,10 +618,19 @@ function firmar(id, firmaEmpleado, firmaResponsable) {
       const destino = path.join(FIRMAS_DIR, nombre);
       const temporal = path.join(FIRMAS_DIR, `.${nombre}.tmp`);
       archivos.push({ nombre, destino, temporal });
-      guardarArchivo(() => fs.writeFileSync(temporal, imagen, { flag: 'wx' }));
+      guardarArchivo(() => {
+        fs.writeFileSync(temporal, imagen, { flag: 'wx' });
+        sincronizar(temporal, 'r+');
+      });
     }
     for (const { temporal, destino } of archivos) {
       guardarArchivo(() => fs.renameSync(temporal, destino));
+    }
+    if (process.platform === 'linux') {
+      guardarArchivo(() => {
+        sincronizar(FIRMAS_DIR, 'r');
+        sincronizar(DATA_DIR, 'r');
+      });
     }
     confirmarFirma.run(archivos[0].nombre, archivos[1].nombre, ahora(), id);
     return obtener(id);
@@ -639,13 +658,29 @@ function firmaPublicada(nombre) {
 // El mismo bloqueo de escritura impide limpiar los archivos de una firma en curso.
 db.transaction(() => {
   const referencias = new Set(db.prepare(
-    `SELECT firma_empleado AS nombre FROM movimientos WHERE estado = 'firmado'
-     UNION SELECT firma_responsable FROM movimientos WHERE estado = 'firmado'`
+    `SELECT firma_empleado AS nombre FROM movimientos
+     UNION SELECT firma_responsable FROM movimientos`
   ).pluck().all());
-  const nombreFirma = /^(?:\.)?\d+-(?:empleado|responsable)(?:-[0-9a-f-]{36})?\.png(?:\.tmp)?$/;
+  const definitivo = /^\d+-(?:empleado|responsable)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.png$/i;
+  let cuarentena;
   for (const archivo of fs.readdirSync(FIRMAS_DIR, { withFileTypes: true })) {
-    if (archivo.isFile() && nombreFirma.test(archivo.name) && !referencias.has(archivo.name)) {
-      quitarArchivo(path.join(FIRMAS_DIR, archivo.name));
+    const { name: nombre } = archivo;
+    if (!archivo.isFile() || referencias.has(nombre)) continue;
+    const ruta = path.join(FIRMAS_DIR, nombre);
+    if (nombre.startsWith('.') && nombre.endsWith('.tmp') && definitivo.test(nombre.slice(1, -4))) {
+      quitarArchivo(ruta);
+    } else if (definitivo.test(nombre)) {
+      try {
+        if (!cuarentena) {
+          const carpeta = path.join(DATA_DIR, 'firmas-cuarentena');
+          fs.mkdirSync(carpeta, { recursive: true });
+          cuarentena = fs.mkdtempSync(path.join(carpeta, 'lote-'));
+        }
+        fs.renameSync(ruta, path.join(cuarentena, nombre));
+        console.warn('Firma apartada en cuarentena', path.basename(cuarentena), nombre);
+      } catch (error) {
+        console.error('No se pudo apartar una firma', nombre, error.code);
+      }
     }
   }
 }).immediate();
@@ -657,7 +692,7 @@ function cancelar(id) {
 }
 
 module.exports = {
-  db, DATA_DIR, FIRMAS_DIR, DECLARACIONES, ErrorMovimiento,
+  db, DATA_DIR, FIRMAS_DIR, DECLARACIONES, ErrorMovimiento, ErrorValidacion,
   crearYActivar, obtener, estadoDe, activo, listar, firmar, firmaPublicada, cancelar,
   entregasPendientes, historial,
 };

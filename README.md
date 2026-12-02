@@ -15,7 +15,7 @@ teclado nunca aparece**.
 | `/registros` | Almacenista (PC) | Histórico agrupado por entrega, con las firmas, en dos pestañas (*Recepciones rápidas por entrega diaria* / *Recepciones detalladas por herramienta asignada*), y descarga a Excel |
 
 El envío a la tablet es instantáneo (Server-Sent Events); no hay que refrescar nada.
-Solo puede haber **un movimiento activo a la vez**: enviar uno nuevo cancela el anterior.
+Solo puede haber **un movimiento activo a la vez**: si el turno está ocupado, la nueva solicitud recibe 409. El turno se libera al firmar o cancelar el movimiento activo.
 
 ## Flujo de firma en la tablet
 
@@ -172,7 +172,8 @@ separadas si se van a devolver por separado.
 Todo vive en `./data`, montado como volumen en `/datos`:
 
 - `firmas.db` — base SQLite con los movimientos y el vínculo entrega ↔ devolución
-- `firmas/` — un PNG por firma (`<id>-empleado.png`, `<id>-responsable.png`)
+- `firmas/` contiene un PNG por firma. Los archivos nuevos usan `<id>-empleado-<uuid>.png` y `<id>-responsable-<uuid>.png`. Se conservan los nombres históricos sin UUID.
+- `firmas-cuarentena/` guarda archivos con UUID que al arrancar quedaron sin referencia. El registro del servidor indica el lote y el nombre. Incluye la carpeta en el respaldo y concilia cada archivo con la base restaurada antes de devolverlo a `firmas/`.
 
 **Respaldar esa carpeta es respaldar todo el registro.** Copiarla con el contenedor
 detenido (`docker compose stop`) evita copiar la base a medio escribir.
