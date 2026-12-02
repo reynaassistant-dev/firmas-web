@@ -6,7 +6,7 @@
   "type": "commonjs",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test pruebas/contrato/"
+    "test": "node --test pruebas/contrato/index.js pruebas/contrato/checkout.test.js"
   },
   "dependencies": {
     "better-sqlite3": "^11.7.0",
