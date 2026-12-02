@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -25,6 +26,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
@@ -38,6 +40,7 @@ import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -49,30 +52,36 @@ internal fun AjustesFirma(
     desbloquear: () -> Unit,
     cancelar: () -> Unit,
     antesDeElegirQr: () -> Unit,
-    guardar: (String, ClienteApi) -> Unit,
+    despuesDeElegirQr: () -> Unit,
+    guardar: suspend (String, ClienteApi, () -> Unit) -> Unit,
     salir: () -> Unit,
     cambiarOrigen: () -> Boolean,
+    abandonarEnvio: suspend () -> Unit,
 ) {
     val resolver = LocalContext.current.contentResolver
     val alcance = rememberCoroutineScope()
-    var direccion by remember { mutableStateOf(administrada ?: config.origen) }
+    var direccion by rememberSaveable { mutableStateOf(administrada ?: config.origenPendiente ?: config.origen) }
     var codigo by remember { mutableStateOf("") }
     var pin by remember { mutableStateOf("") }
     var repetir by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var trabajando by remember { mutableStateOf(false) }
-    var canje by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var autorizarCambio by remember { mutableStateOf(false) }
+    var confirmarCambio by remember { mutableStateOf(false) }
     val elegir = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        despuesDeElegirQr()
         if (uri != null) {
             trabajando = true
             alcance.launch {
                 try {
-                    direccion = withContext(Dispatchers.IO) { leerQr(resolver, uri) }
+                    val texto = withContext(Dispatchers.IO) { leerQr(resolver, uri) }
+                    if (texto.matches(Regex("[A-Za-z0-9_-]{16}"))) codigo = texto
+                    else direccion = ClienteApi.validarDireccion(texto, false)
                     error = null
                 } catch (fallo: CancellationException) {
                     throw fallo
                 } catch (_: Exception) {
-                    error = "No se pudo leer un código QR con una dirección HTTPS."
+                    error = "No se pudo leer un QR con una dirección HTTPS o un código de vinculación."
                 } finally {
                     trabajando = false
                 }
@@ -98,6 +107,19 @@ internal fun AjustesFirma(
         }
     }
 
+    if (confirmarCambio && (!config.tienePin || desbloqueado)) {
+        AlertDialog(
+            onDismissRequest = { confirmarCambio = false },
+            title = { Text("¿Abandonar el envío anterior?") },
+            text = { Text("El movimiento podría estar firmado en el servidor anterior. Comprueba el resultado allí antes de repetirlo.") },
+            confirmButton = {
+                TextButton(onClick = { autorizarCambio = true; confirmarCambio = false }) {
+                    Text("Autorizar cambio")
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmarCambio = false }) { Text("Volver") } },
+        )
+    }
     BackHandler { if (!trabajando) cancelar() }
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
@@ -120,47 +142,54 @@ internal fun AjustesFirma(
                 enabled = administrada == null && !trabajando, singleLine = true, modifier = Modifier.fillMaxWidth(),
             )
             if (administrada != null) Text("Dirección administrada")
-            if (administrada == null) {
-                TextButton(enabled = !trabajando, onClick = {
-                    ejecutar {
-                        antesDeElegirQr()
+            TextButton(enabled = !trabajando, onClick = {
+                ejecutar {
+                    antesDeElegirQr()
+                    try {
                         elegir.launch("image/*")
+                    } catch (fallo: RuntimeException) {
+                        despuesDeElegirQr()
+                        throw fallo
                     }
-                }) { Text("Leer QR desde una imagen") }
-            }
+                }
+            }) { Text("Leer QR desde una imagen") }
             OutlinedTextField(
                 codigo, { codigo = it }, label = { Text("Código de vinculación") },
                 supportingText = {
                     Text(if (config.origen.isEmpty()) "Solicita el código a administración."
                         else "Deja vacío para comprobar la vinculación guardada.")
                 },
-                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrect = false),
                 enabled = !trabajando, singleLine = true, modifier = Modifier.fillMaxWidth(),
             )
             if (!config.tienePin) {
                 Pin(pin, { pin = it }, "Crear PIN de soporte", !trabajando)
                 Pin(repetir, { repetir = it }, "Repetir PIN de soporte", !trabajando)
             }
+            if (!cambiarOrigen() && !autorizarCambio) {
+                TextButton(enabled = !trabajando, onClick = { confirmarCambio = true }) {
+                    Text("Abandonar el envío y cambiar de servidor")
+                }
+            }
             Button(enabled = !trabajando && (administrada ?: direccion).isNotBlank(), onClick = {
                 ejecutar {
                     val origen = ClienteApi.validarDireccion(administrada ?: direccion, false)
                     val mismo = origen == config.origen
-                    check(mismo || cambiarOrigen()) { "Resuelve el envío anterior antes de cambiar de servidor." }
+                    check(mismo || cambiarOrigen() || autorizarCambio) { "Resuelve el envío anterior antes de cambiar de servidor." }
                     val pinNuevo = if (config.tienePin) null else pin.also {
                         require(it.matches(Regex("[0-9]{6,12}")) && it == repetir) {
                             "Usa el mismo PIN de 6 a 12 dígitos en los dos campos."
                         }
                     }
-                    val anterior = canje?.takeIf { it.first == origen }?.second
+                    val anterior = withContext(Dispatchers.IO) { config.pendiente(origen) }
                     val entrada = codigo.trim()
                     val token = when {
-                        anterior != null && entrada.isEmpty() -> anterior
-                        entrada.isNotEmpty() -> withContext(Dispatchers.IO) {
-                            ClienteApi(origen).vincularTablet(entrada)
-                        }.also {
-                            canje = origen to it
-                            codigo = ""
-                        }
+                        anterior.isNotEmpty() && entrada.isEmpty() -> anterior
+                        entrada.isNotEmpty() -> withContext(Dispatchers.IO + NonCancellable) {
+                            ClienteApi(origen).vincularTablet(entrada).also {
+                                config.guardarPendiente(origen, it)
+                            }
+                        }.also { codigo = "" }
                         mismo -> withContext(Dispatchers.IO) { config.credencial() }
                         else -> ""
                     }
@@ -168,8 +197,8 @@ internal fun AjustesFirma(
                     val api = ClienteApi(origen, token)
                     withContext(Dispatchers.IO) { api.comprobarTablet() }
                     // La comprobación y el guardado pertenecen al mismo origen y credencial.
-                    config.guardar(origen, token, pinNuevo)
-                    guardar(origen, api)
+                    if (!mismo && autorizarCambio && !cambiarOrigen()) abandonarEnvio()
+                    guardar(origen, api) { config.guardar(origen, token, pinNuevo) }
                 }
             }) { Text(if (trabajando) "Comprobando…" else "Comprobar y entrar en Firma") }
             if (config.activa) {
@@ -208,7 +237,7 @@ private fun leerQr(resolver: ContentResolver, uri: Uri): String {
         imagen.getPixels(pixeles, 0, imagen.width, 0, 0, imagen.width, imagen.height)
         val fuente = RGBLuminanceSource(imagen.width, imagen.height, pixeles)
         val texto = QRCodeReader().decode(BinaryBitmap(HybridBinarizer(fuente))).text
-        ClienteApi.validarDireccion(texto, false)
+        texto.trim()
     } finally {
         imagen.recycle()
     }

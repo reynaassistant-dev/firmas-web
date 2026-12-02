@@ -63,12 +63,29 @@ class Principal : ComponentActivity() {
     private var fijado by mutableStateOf(false)
     private var estadoQuiosco by mutableStateOf<String?>(null)
     private val temporizador = Handler(Looper.getMainLooper())
+    private var eligiendoQr = false
+    private val vencerSoporte = Runnable { cerrarSoporte() }
     private val abrirSoporte = Runnable {
         if (modoFirma && !soporte && !firma.enviando) {
+            firma.empleado.descartar()
+            firma.almacenista.descartar()
             actualizarAdministrada()
             desbloqueado = false
             soporte = true
+            renovarSoporte()
         }
+    }
+
+    private fun renovarSoporte() {
+        temporizador.removeCallbacks(vencerSoporte)
+        if (soporte && !eligiendoQr) temporizador.postDelayed(vencerSoporte, 60_000)
+    }
+
+    private fun cerrarSoporte() {
+        temporizador.removeCallbacks(vencerSoporte)
+        soporte = false
+        desbloqueado = false
+        if (modoFirma && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) entrarQuiosco()
     }
 
     private fun actualizarAdministrada() {
@@ -110,7 +127,8 @@ class Principal : ComponentActivity() {
         super.onResume()
         actualizarAdministrada()
         actualizarQuiosco()
-        if (fijarAlReanudar) {
+        renovarSoporte()
+        if (fijarAlReanudar && !eligiendoQr) {
             fijarAlReanudar = false
             entrarQuiosco()
         }
@@ -118,7 +136,23 @@ class Principal : ComponentActivity() {
 
     override fun onPause() {
         temporizador.removeCallbacks(abrirSoporte)
+        temporizador.removeCallbacks(vencerSoporte)
+        if (soporte && !eligiendoQr) {
+            if (!isChangingConfigurations) soporte = false
+            desbloqueado = false
+        }
         super.onPause()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("soporte", soporte)
+        outState.putBoolean("eligiendoQr", eligiendoQr)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        renovarSoporte()
     }
 
     override fun dispatchTouchEvent(evento: MotionEvent): Boolean {
@@ -139,6 +173,8 @@ class Principal : ComponentActivity() {
         super.onCreate(savedInstanceState)
         configFirma = ConfiguracionFirma(this)
         modoFirma = configFirma.activa
+        soporte = savedInstanceState?.getBoolean("soporte") == true
+        eligiendoQr = soporte && savedInstanceState?.getBoolean("eligiendoQr") == true
         if (modoFirma) {
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             fijarAlReanudar = savedInstanceState == null ||
@@ -177,25 +213,30 @@ class Principal : ComponentActivity() {
                     }
                 }
             }
+            LaunchedEffect(modoFirma) {
+                if (modoFirma) repeatOnLifecycle(Lifecycle.State.RESUMED) { firma.sondear() }
+            }
             MaterialTheme {
                 Surface(Modifier.fillMaxSize()) {
                     if (soporte) {
                         AjustesFirma(
                             configFirma, administrada, desbloqueado,
                             desbloquear = { desbloqueado = true },
-                            cancelar = {
-                                soporte = false
-                                desbloqueado = false
-                                if (modoFirma) entrarQuiosco()
+                            cancelar = ::cerrarSoporte,
+                            antesDeElegirQr = {
+                                eligiendoQr = true
+                                renovarSoporte()
+                                liberarQuiosco()
                             },
-                            antesDeElegirQr = ::liberarQuiosco,
-                            guardar = { origen, api ->
-                                firma.conectar(origen, api)
+                            despuesDeElegirQr = {
+                                eligiendoQr = false
+                                renovarSoporte()
+                            },
+                            guardar = { origen, api, persistir ->
+                                firma.conectar(origen, api, persistir)
                                 errorFirma = null
                                 modoFirma = true
-                                soporte = false
-                                desbloqueado = false
-                                entrarQuiosco()
+                                cerrarSoporte()
                             },
                             salir = {
                                 liberarQuiosco()
@@ -208,13 +249,9 @@ class Principal : ComponentActivity() {
                                 ajustes = true
                             },
                             cambiarOrigen = { firma.admiteCambio(configFirma.origen) },
+                            abandonarEnvio = { firma.abandonarEnvio(configFirma.origen) },
                         )
                     } else if (modoFirma) {
-                        LaunchedEffect(Unit) {
-                            repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                                firma.sondear()
-                            }
-                        }
                         Column {
                             errorFirma?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                             if (!fijado) {
@@ -237,6 +274,7 @@ class Principal : ComponentActivity() {
                             TextButton(enabled = !probando, onClick = {
                                 desbloqueado = false
                                 soporte = true
+                                renovarSoporte()
                             }) { Text("Configurar modo Firma") }
                             OutlinedTextField(
                                 direccion, { direccion = it }, label = { Text("Dirección del servidor") },

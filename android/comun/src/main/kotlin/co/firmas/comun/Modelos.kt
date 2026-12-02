@@ -41,6 +41,7 @@ data class Movimiento(
     val herramientas: List<Herramienta>?,
     val pendientes: List<Herramienta>?,
     val entrega_id: Long? = null,
+    val entregaCodigo: String? = null,
 )
 
 data class Turno(

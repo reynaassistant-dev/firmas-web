@@ -130,6 +130,41 @@ class ClienteApiTest {
     }
 
     @Test
+    fun tabletConElContratoDelServidorConfigurado() {
+        val origen = System.getenv("FIRMAS_URL_TURNO_PRUEBAS")
+        assumeTrue(!origen.isNullOrBlank())
+        val url = checkNotNull(origen)
+        val turnoUnico = System.getenv("FIRMAS_TURNO_UNICO_PRUEBAS") == "1"
+        val operador = System.getenv("FIRMAS_OPERADOR_PRUEBAS").orEmpty()
+        val codigo = System.getenv("FIRMAS_VINCULACION_PRUEBAS").orEmpty()
+        val operar = ClienteApi(url, operador, permitirHttpLocal = true)
+        val tablet = if (codigo.isEmpty()) operar else {
+            val credencial = ClienteApi(url).vincularTablet(codigo)
+            ClienteApi(url, credencial).also { assertTrue(it.comprobarTablet().isNotBlank()) }
+        }
+        operar.comprobarAcceso()
+        assertNull(tablet.activo())
+        val alta = Alta("ENTREGA", listOf(Herramienta(descripcion = "Martillo sintético")),
+            empleado = "Empleado sintético")
+        val anterior = operar.alta(alta)
+        assertEquals(anterior.id, tablet.activo()?.id)
+        assertEquals(anterior.id, tablet.activo()?.id)
+        if (codigo.isNotEmpty()) {
+            val denegado = assertThrows(ErrorApi::class.java) { operar.firmar(anterior.id, PNG, PNG_RESPONSABLE) }
+            assertEquals("PERMISO_DENEGADO", denegado.codigo)
+        }
+        firmar(tablet, anterior.id)
+        val nuevo = operar.alta(alta)
+        val conflicto = assertThrows(ErrorApi::class.java) { tablet.firmar(anterior.id, PNG, PNG_RESPONSABLE) }
+        assertEquals(if (turnoUnico) 409 else 400, conflicto.http)
+        if (turnoUnico) {
+            assertEquals("ESTADO_INCOMPATIBLE", conflicto.codigo)
+            assertEquals("firmado", tablet.estadoFirma(anterior.id).estado)
+        }
+        assertEquals(nuevo.id, tablet.activo()?.id)
+    }
+
+    @Test
     fun respuestaDeFirmaPerdidaSeReconciliaPorIdAunqueElActivoCambie() {
         var publicado = false
         var escritos = 0

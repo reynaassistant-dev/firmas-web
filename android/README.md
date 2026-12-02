@@ -91,13 +91,15 @@ ID requieren #14.
 ## Preparar una tablet de firma
 
 1. En la pantalla de servidor de Almacén, elige **Configurar modo Firma**.
-   Indica la URL base HTTPS o importa una imagen con un QR que contenga
-   únicamente esa URL. En una tablet gestionada, el administrador puede
+   Indica la URL base HTTPS de `HOST_MOVIL` o importa una imagen con un QR
+   que contenga esa URL. El host del panel devuelve 404 al vincular. En una tablet gestionada, el administrador puede
    fijar la dirección con la configuración de app `servidor_https`.
 2. Solicita a administración el código de vinculación de un solo uso.
-   Introdúcelo y crea un PIN local de soporte de 6 a 12 dígitos. La app
-   comprueba salud y sesión de tablet antes de guardar la dirección y cifra
-   la credencial con Android Keystore. Al cambiar de origen pide otro código.
+   Vincula la tablet antes de abrir el primer turno. Introduce el código
+   tal como se emitió, o léelo desde una imagen QR, y crea un PIN local de soporte de 6 a 12 dígitos. La app
+   cifra y guarda la credencial pendiente con Android Keystore al canjear el
+   código. Comprueba la sesión antes de activar la dirección. Si falla la
+   comprobación, deja el código vacío y vuelve a probar el mismo origen. Al cambiar de origen pide otro código.
 3. Autoriza el paquete `co.firmas.piloto` para Lock Task desde el controlador
    de políticas de Android. Si el equipo carece de gestión, acepta la
    fijación de pantalla cuando Android la pida. El piloto usa una tablet
@@ -112,18 +114,22 @@ se dibuja, al volver avisa y pide capturar de nuevo si el turno sigue pendiente.
 
 Para abrir soporte mantén tres dedos sobre la pantalla durante tres
 segundos e introduce el PIN. Los ajustes y la salida a Almacén quedan
-detrás de este acceso. Para seleccionar una imagen QR, la app sale
+detrás de este acceso. Soporte se cierra al pausar o tras un minuto de
+inactividad. Si se olvida el PIN, pide a administración que revoque la
+tablet, borra los datos locales de la aplicación y vuelve a vincularla
+con un código nuevo. Verifica primero cualquier firma pendiente. Para seleccionar una imagen QR, la app sale
 temporalmente de Lock Task tras autenticar a soporte y lo vuelve a pedir
 al regresar a Firma. **Volver** conserva la dirección y las firmas en curso.
 Una dirección administrada nueva requiere comprobarla y vincular el equipo
-antes de aplicarla.
+antes de aplicarla. Si el servidor anterior ya no responde, soporte permite
+autorizar el cambio tras advertir que la firma podría existir allí.
 
-Para el piloto de Firma se necesitan la vinculación de #13 y la consulta de
-estado y el guardado de ambos PNG de #14.
+Para el piloto de Firma se necesitan la consulta de estado y el guardado de ambos PNG
+del PR #20 y la vinculación y los permisos del PR #22.
 
 ## Pruebas
 
-Desde `android/`, `gradle :comun:test :almacen:test` ejecuta las pruebas JVM,
+Desde `android/`, `gradle :comun:test :almacen:test :app:test` ejecuta las pruebas JVM,
 incluidas las de HTTP simulado. Desde la raíz del repositorio, con las dependencias Node instaladas:
 
 ```sh

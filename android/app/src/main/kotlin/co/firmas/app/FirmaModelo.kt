@@ -15,6 +15,8 @@ import co.firmas.comun.Movimiento
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -33,11 +35,14 @@ internal class FirmaModelo(app: Application) : AndroidViewModel(app) {
     private var cliente: ClienteApi? = null
     private var anterior = 0L
     private var pendiente = 0L
+    private var vencimiento: Job? = null
 
     var movimiento by mutableStateOf<Movimiento?>(null)
         private set
     var paso by mutableStateOf(Paso.RESUMEN)
     var confirmado by mutableStateOf<String?>(null)
+        private set
+
     var error by mutableStateOf<String?>(null)
         private set
     var conexion by mutableStateOf<String?>(null)
@@ -54,25 +59,49 @@ internal class FirmaModelo(app: Application) : AndroidViewModel(app) {
     val empleado = Trazo()
     val almacenista = Trazo()
 
-    fun conectar(direccion: String, api: ClienteApi) {
-        if (origen != direccion) {
-            cambiar(null)
-            confirmado = null
-            aviso = null
-            error = null
-            conexion = null
-            accesoSuspendido = false
-            anterior = registro.getLong("captura:$direccion", 0)
-            pendiente = registro.getLong("envio:$direccion", 0)
-            incierto = pendiente != 0L
+    suspend fun conectar(direccion: String, api: ClienteApi, guardar: () -> Unit = {}) {
+        operaciones.withLock {
+            guardar()
+            if (origen != direccion) {
+                cambiar(null)
+                cerrarConfirmacion()
+                aviso = null
+                error = null
+                conexion = null
+                accesoSuspendido = false
+                anterior = registro.getLong("captura:$direccion", 0)
+                pendiente = registro.getLong("envio:$direccion", 0)
+                incierto = pendiente != 0L
+            }
+            origen = direccion
+            cliente = api
+            despertar.trySend(Unit)
         }
-        origen = direccion
-        cliente = api
-        despertar.trySend(Unit)
+    }
+
+    fun cerrarConfirmacion() {
+        vencimiento?.cancel()
+        confirmado = null
     }
 
     fun admiteCambio(direccion: String) =
         !enviando && registro.getLong("envio:$direccion", 0) == 0L
+
+    suspend fun abandonarEnvio(direccion: String) = operaciones.withLock {
+        check(!enviando)
+        check(registro.edit().remove("envio:$direccion").remove("captura:$direccion").commit()) {
+            "No se pudo descartar el envío anterior."
+        }
+        if (origen == direccion) {
+            pendiente = 0
+            incierto = false
+            anterior = 0
+            cambiar(null)
+            error = null
+            aviso = null
+            cerrarConfirmacion()
+        }
+    }
 
     suspend fun sondear() {
         val actual = AtomicReference(red.activeNetwork)
@@ -144,13 +173,8 @@ internal class FirmaModelo(app: Application) : AndroidViewModel(app) {
             if (pendiente != 0L) reconciliar(api, pendiente)
             val actual = withContext(Dispatchers.IO) { api.activo() }
             if (actual?.id != movimiento?.id || anterior != 0L) {
-                if (anterior != 0L && actual?.id == anterior) {
-                    aviso = "La aplicación se cerró. Vuelve a capturar las firmas de este movimiento."
-                } else if (anterior != 0L) {
-                    aviso = "La aplicación se cerró y el movimiento anterior terminó."
-                } else if (movimiento != null && confirmado == null) {
-                    aviso = "El movimiento anterior ya no está disponible para firmar."
-                }
+                aviso = avisoAlCambiar(actual?.id, movimiento?.id, anterior, confirmado)
+                if (actual != null) cerrarConfirmacion()
                 anterior = 0
                 error = null
                 cambiar(actual)
@@ -176,6 +200,7 @@ internal class FirmaModelo(app: Application) : AndroidViewModel(app) {
         } catch (fallo: ErrorApi) {
             if (fallo.http == 404 && fallo.codigo == "NO_ENCONTRADO") {
                 cerrarTurno()
+                error = null
                 aviso = "La tablet ya no tiene acceso al movimiento anterior."
                 return
             }
@@ -185,7 +210,8 @@ internal class FirmaModelo(app: Application) : AndroidViewModel(app) {
             "firmado" -> confirmar(estado)
             "cancelado" -> {
                 cerrarTurno()
-                aviso = "El movimiento fue cancelado."
+                error = null
+                aviso = "El movimiento ${estado.codigo} fue cancelado."
             }
             "esperando" -> {
                 registrarEnvio(0)
@@ -212,7 +238,12 @@ internal class FirmaModelo(app: Application) : AndroidViewModel(app) {
 
     private fun confirmar(estado: Movimiento) {
         cerrarTurno()
+        cerrarConfirmacion()
         confirmado = estado.codigo
+        vencimiento = viewModelScope.launch {
+            delay(4_000)
+            confirmado = null
+        }
         error = null
         aviso = null
     }

@@ -16,25 +16,38 @@ internal const val ALTO = 360f
 private const val GROSOR = 5f
 
 internal class Trazo {
-    private val lineas = mutableStateListOf<MutableList<Offset>>()
+    private val lineas = mutableStateListOf<List<Offset>>()
+    private val provisional = mutableStateListOf<Offset>()
     val tieneTinta get() = lineas.isNotEmpty()
 
-    fun empezar(punto: Offset) { lineas.add(mutableStateListOf(punto)) }
-    fun agregar(punto: Offset) {
-        val ultima = lineas.lastOrNull() ?: return
-        if (ultima.last() != punto) ultima.add(punto)
+    fun empezar(punto: Offset) {
+        provisional.clear()
+        provisional.add(punto)
     }
 
-    fun borrar() = lineas.clear()
+    fun previsualizar(punto: Offset) {
+        val anterior = provisional.lastOrNull() ?: return
+        if (anterior != punto) provisional.add(punto)
+    }
 
-    fun dibujar(canvas: Canvas) {
+    fun terminar() {
+        if (provisional.isNotEmpty()) lineas.add(provisional.toList())
+    }
+    fun descartar() = provisional.clear()
+    fun borrar() {
+        descartar()
+        lineas.clear()
+    }
+
+    fun dibujar(canvas: Canvas, incluirProvisional: Boolean = false) {
         val pintura = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(20, 32, 49)
             strokeWidth = GROSOR
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
-        for (puntos in lineas) {
+        val visibles = if (incluirProvisional && provisional.isNotEmpty()) lineas + listOf(provisional) else lineas
+        for (puntos in visibles) {
             val primero = puntos.first()
             if (puntos.size == 1) {
                 pintura.style = Paint.Style.FILL

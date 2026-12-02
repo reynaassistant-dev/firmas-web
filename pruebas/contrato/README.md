@@ -37,3 +37,23 @@ elimina sus carpetas temporales al terminar.
 | #15 y #16 | Integrar el borrador ante conflicto y el sondeo de la tablet. Probar captura con dedo, rotación, quiosco y recuperación por túnel. |
 | #17 | Verificar límites de 200 y 1.000 con volumen sintético, contenido y presentación de las exportaciones y retirada de las vistas operativas en el corte. |
 | #18 | Ensayar el respaldo operativo y la reversión en el entorno aislado del piloto. |
+
+## Caso de Firma con las ramas del servidor
+
+El caso «La tablet observa» usa el servidor de transición en este checkout.
+Al integrar #20, invoca `comprobarFirma` con `turnoUnico: true` para exigir
+409 `ESTADO_INCOMPATIBLE` y comprobar el estado firmado por ID aunque ya
+haya otro activo. Al integrar #22, vincula antes del alta y pasa a
+`comprobarFirma` las funciones HTTP con sus roles: operación para crear,
+tablet para consultar y firmar, y administración para descargar los PNG.
+El parámetro `turnoUnico` sigue reflejando si #20 está incorporado.
+
+Para ejecutar el caso equivalente del cliente Kotlin contra un servidor
+sintético aislado, configura `FIRMAS_URL_TURNO_PRUEBAS` y ejecuta
+`gradle :comun:test --tests '*tabletConElContratoDelServidorConfigurado'`
+desde `android/`. Con #20, añade `FIRMAS_TURNO_UNICO_PRUEBAS=1`.
+Con #22, usa una URL HTTPS de prueba, un Bearer de operación en
+`FIRMAS_OPERADOR_PRUEBAS` y un código de un solo uso en
+`FIRMAS_VINCULACION_PRUEBAS`. Para TLS local con un certificado sintético,
+`FIRMAS_CONFIANZA_TLS_PRUEBAS` apunta al almacén de confianza de la JVM de
+pruebas. El código debe poder vincular la única tablet antes del alta.

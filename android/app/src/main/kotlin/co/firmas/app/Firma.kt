@@ -42,14 +42,14 @@ internal fun Firma(modelo: FirmaModelo) {
             modelo.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             modelo.conexion?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             modelo.aviso?.let { Text(it) }
-            val confirmado = modelo.confirmado
             val actual = modelo.movimiento
+            val confirmado = confirmacionVisible(actual?.id, modelo.confirmado)
             when {
                 modelo.accesoSuspendido -> Text("Acceso suspendido. Abre soporte para revisar la vinculación.")
                 confirmado != null -> {
                     Text("Firmas guardadas", style = MaterialTheme.typography.headlineMedium)
                     Text(confirmado)
-                    Button(onClick = { modelo.confirmado = null }) { Text("Continuar") }
+                    Button(onClick = modelo::cerrarConfirmacion) { Text("Continuar") }
                 }
                 actual == null -> Text(
                     if (modelo.incierto) "Comprobando el resultado del envío" else "Esperando movimiento",
@@ -74,17 +74,23 @@ internal fun Firma(modelo: FirmaModelo) {
                                 actual.codigo_empleado?.takeIf { it.isNotBlank() }?.let { Text("Ficha: $it") }
                                 actual.departamento?.takeIf { it.isNotBlank() }?.let { Text("Departamento: $it") }
                                 Text("Almacenista: ${actual.responsable.orEmpty()}")
-                                for (linea in actual.herramientas.orEmpty()) {
-                                    val sentido = when (linea.sentido) {
-                                        "devuelve" -> "Devuelve · "
-                                        "recibe" -> "Recibe · "
-                                        else -> ""
+                                actual.entregaCodigo?.takeIf { it.isNotBlank() }?.let {
+                                    Text("Recepción de origen: $it")
+                                }
+                                val lineas = actual.herramientas.orEmpty()
+                                val grupos = if (actual.tipo == "CAMBIO") listOf(
+                                    "Devuelve" to lineas.filter { it.sentido == "devuelve" },
+                                    "Recibe" to lineas.filter { it.sentido == "recibe" },
+                                ) else listOf(null to lineas)
+                                for ((rotulo, herramientas) in grupos) {
+                                    rotulo?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
+                                    for (linea in herramientas) {
+                                        Text(listOfNotNull(
+                                            "${linea.cantidad ?: "1"} × ${linea.descripcion.orEmpty()}",
+                                            linea.estado?.takeIf { it.isNotBlank() },
+                                            linea.observaciones?.takeIf { it.isNotBlank() },
+                                        ).joinToString(" · "))
                                     }
-                                    Text(listOfNotNull(
-                                        "$sentido${linea.cantidad ?: "1"} × ${linea.descripcion.orEmpty()}",
-                                        linea.estado?.takeIf { it.isNotBlank() },
-                                        linea.observaciones?.takeIf { it.isNotBlank() },
-                                    ).joinToString(" · "))
                                 }
                                 actual.observaciones?.takeIf { it.isNotBlank() }?.let { Text(it) }
                                 Text("Declaración", style = MaterialTheme.typography.titleLarge)
@@ -101,9 +107,11 @@ internal fun Firma(modelo: FirmaModelo) {
                                 nombre?.takeIf { it.isNotBlank() }?.let { Text(it) }
                                 Lienzo(trazo, editable, anchoLienzo)
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedButton(enabled = editable, onClick = {
-                                        modelo.paso = if (empleado) Paso.RESUMEN else Paso.EMPLEADO
-                                    }) { Text("Volver") }
+                                    if (empleado) {
+                                        OutlinedButton(enabled = editable, onClick = {
+                                            modelo.paso = Paso.RESUMEN
+                                        }) { Text("Volver") }
+                                    }
                                     OutlinedButton(enabled = editable && trazo.tieneTinta, onClick = trazo::borrar) {
                                         Text("Borrar")
                                     }
@@ -139,24 +147,33 @@ private fun Lienzo(trazo: Trazo, editable: Boolean, ancho: Dp) {
                     (posicion.x / size.width * ANCHO).coerceIn(0.5f, ANCHO - 0.5f),
                     (posicion.y / size.height * ALTO).coerceIn(0.5f, ALTO - 0.5f),
                 )
-                awaitEachGesture {
-                    val inicio = awaitFirstDown(requireUnconsumed = true)
-                    trazo.empezar(punto(inicio.position))
-                    inicio.consume()
-                    do {
-                        val cambio = awaitPointerEvent().changes.firstOrNull { it.id == inicio.id } ?: break
-                        if (cambio.isConsumed) break
-                        for (muestra in cambio.historical) trazo.agregar(punto(muestra.position))
-                        trazo.agregar(punto(cambio.position))
-                        cambio.consume()
-                    } while (cambio.pressed)
+                try {
+                    awaitEachGesture {
+                        val inicio = awaitFirstDown(requireUnconsumed = true)
+                        trazo.empezar(punto(inicio.position))
+                        inicio.consume()
+                        do {
+                            val evento = awaitPointerEvent()
+                            if (evento.changes.any { it.id != inicio.id && it.pressed }) break
+                            val cambio = evento.changes.firstOrNull { it.id == inicio.id } ?: break
+                            if (cambio.isConsumed) break
+                            for (muestra in cambio.historical) trazo.previsualizar(punto(muestra.position))
+                            trazo.previsualizar(punto(cambio.position))
+                            // Solo un gesto de un dedo terminado puede agregar una firma.
+                            if (!cambio.pressed) trazo.terminar()
+                            cambio.consume()
+                        } while (cambio.pressed)
+                        trazo.descartar()
+                    }
+                } finally {
+                    trazo.descartar()
                 }
             }
     ) {
         val canvas = drawContext.canvas.nativeCanvas
         canvas.save()
         canvas.scale(size.width / ANCHO, size.height / ALTO)
-        trazo.dibujar(canvas)
+        trazo.dibujar(canvas, incluirProvisional = true)
         canvas.restore()
     }
 }

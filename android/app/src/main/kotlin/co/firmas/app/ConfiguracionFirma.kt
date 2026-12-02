@@ -20,8 +20,15 @@ internal class ConfiguracionFirma(context: Context) {
     val origen get() = preferencias.getString("origen", "").orEmpty()
     val tienePin get() = preferencias.contains("huella")
 
-    fun credencial(): String {
-        val dato = preferencias.getString("credencial", null) ?: return ""
+    val origenPendiente get() = preferencias.getString("origen_pendiente", null)
+
+    fun credencial(): String = descifrar(origen, "credencial")
+
+    fun pendiente(origen: String): String =
+        if (origen == origenPendiente) descifrar(origen, "credencial_pendiente") else ""
+
+    private fun descifrar(origen: String, campo: String): String {
+        val dato = preferencias.getString(campo, null) ?: return ""
         val bytes = Base64.decode(dato, Base64.NO_WRAP)
         val cifrado = Cipher.getInstance("AES/GCM/NoPadding")
         cifrado.init(Cipher.DECRYPT_MODE, clave(), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
@@ -29,13 +36,24 @@ internal class ConfiguracionFirma(context: Context) {
         return cifrado.doFinal(bytes, 12, bytes.size - 12).toString(Charsets.UTF_8)
     }
 
-    fun guardar(origen: String, credencial: String, pinNuevo: String?) {
+    private fun cifrar(origen: String, credencial: String): String {
         val cifrado = Cipher.getInstance("AES/GCM/NoPadding")
         cifrado.init(Cipher.ENCRYPT_MODE, clave())
         cifrado.updateAAD(origen.toByteArray())
-        val dato = cifrado.iv + cifrado.doFinal(credencial.toByteArray())
+        return codificar(cifrado.iv + cifrado.doFinal(credencial.toByteArray()))
+    }
+
+    fun guardarPendiente(origen: String, credencial: String) {
+        check(preferencias.edit().putString("origen_pendiente", origen)
+            .putString("credencial_pendiente", cifrar(origen, credencial)).commit()) {
+            "No se pudo guardar la vinculación pendiente."
+        }
+    }
+
+    fun guardar(origen: String, credencial: String, pinNuevo: String?) {
         val cambio = preferencias.edit().putBoolean("activa", true).putString("origen", origen)
-            .putString("credencial", codificar(dato))
+            .putString("credencial", cifrar(origen, credencial))
+        if (origen == origenPendiente) cambio.remove("origen_pendiente").remove("credencial_pendiente")
         if (!tienePin) {
             require(pinNuevo != null && pinNuevo.matches(Regex("[0-9]{6,12}"))) {
                 "El PIN de soporte debe tener entre 6 y 12 dígitos."
