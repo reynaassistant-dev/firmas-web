@@ -1,5 +1,9 @@
 package co.firmas.almacen
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,10 +36,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeoutOrNull
 
 private val rapidas = listOf("Excelente", "Bueno", "Regular", "Malo", "Con daños")
 private val detalladas = listOf("Excelente", "Bueno", "Regular", "Mantenimiento")
@@ -43,21 +49,54 @@ private val detalladas = listOf("Excelente", "Bueno", "Regular", "Mantenimiento"
 @Composable
 fun Almacen(modelo: AlmacenModelo, abrirAjustes: () -> Unit) {
     val ciclo = LocalLifecycleOwner.current
-    LaunchedEffect(modelo, ciclo) {
+    val contexto = LocalContext.current
+    LaunchedEffect(modelo, ciclo, contexto) {
         ciclo.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            var intervalo = 3_000L
-            while (true) {
-                intervalo = if (modelo.sondear()) 3_000L else (intervalo * 2).coerceAtMost(24_000L)
-                delay(intervalo)
+            val red = contexto.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val reconexion = Channel<Unit>(Channel.CONFLATED)
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                private var redValidada: Network? = null
+
+                override fun onAvailable(network: Network) {
+                    reconexion.trySend(Unit)
+                }
+
+                override fun onCapabilitiesChanged(network: Network, capacidades: NetworkCapabilities) {
+                    if (capacidades.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                        if (redValidada != network) reconexion.trySend(Unit)
+                        redValidada = network
+                    } else if (redValidada == network) {
+                        redValidada = null
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    if (redValidada == network) redValidada = null
+                }
+            }
+            red.registerDefaultNetworkCallback(callback)
+            try {
+                var intervalo = 3_000L
+                while (true) {
+                    reconexion.tryReceive()
+                    intervalo = if (modelo.sondear()) 3_000L else (intervalo * 2).coerceAtMost(24_000L)
+                    withTimeoutOrNull(intervalo) { reconexion.receive() }
+                }
+            } finally {
+                red.unregisterNetworkCallback(callback)
+                reconexion.close()
             }
         }
     }
     LaunchedEffect(modelo.pantalla) { modelo.cargar() }
     var cancelar by rememberSaveable { mutableStateOf<Long?>(null) }
     var repetir by rememberSaveable { mutableStateOf(false) }
+    var confirmar by rememberSaveable { mutableStateOf(false) }
+    var identificador by rememberSaveable { mutableStateOf("") }
     val activo = modelo.turno.activo
     val seguimiento = modelo.seguimiento
     val editable = !modelo.ocupado
+    val editarBorrador = editable && !modelo.turno.resultadoIncierto
 
     Column(Modifier.fillMaxSize()) {
         Surface(color = MaterialTheme.colorScheme.primaryContainer) {
@@ -83,11 +122,12 @@ fun Almacen(modelo: AlmacenModelo, abrirAjustes: () -> Unit) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
             if (activo != null) {
                 Text("${activo.codigo} · Esperando firma", style = MaterialTheme.typography.titleMedium)
+                if (modelo.turno.resultadoIncierto) Text("ID del activo: ${activo.id}")
                 TextButton(enabled = editable, onClick = { cancelar = activo.id }) {
                     Text("Cancelar movimiento")
                 }
             }
-            if (seguimiento != null && seguimiento.id != activo?.id) {
+            if (!modelo.turno.resultadoIncierto && seguimiento != null && seguimiento.id != activo?.id) {
                 val estado = when {
                     modelo.estadoDesconocido -> "Estado por confirmar"
                     seguimiento.estado == "firmado" -> "Firmado"
@@ -102,8 +142,13 @@ fun Almacen(modelo: AlmacenModelo, abrirAjustes: () -> Unit) {
             if (modelo.ocupado) Text("Consultando servidor…")
             if (modelo.turno.resultadoIncierto) {
                 Text("El envío pudo haberse registrado. Verifica el resultado con la tablet o el historial antes de repetir.")
+                modelo.candidato?.let { Text("Posible coincidencia: ${it.codigo}") }
+                TextButton(enabled = editable, onClick = {
+                    identificador = modelo.candidato?.id?.toString().orEmpty()
+                    confirmar = true
+                }) { Text("Sí quedó registrado") }
                 TextButton(
-                    enabled = editable && modelo.turno.comprobado && activo == null,
+                    enabled = modelo.permiteConfirmarAusencia,
                     onClick = { repetir = true },
                 ) { Text("Confirmar que puedo repetir el envío") }
             }
@@ -121,31 +166,31 @@ fun Almacen(modelo: AlmacenModelo, abrirAjustes: () -> Unit) {
                             if (detallada) "Herramientas asignadas" else "Entrega diaria",
                             style = MaterialTheme.typography.titleLarge,
                         )
-                        Campo("Empleado", borrador.empleado, editable) { borrador.empleado = it }
-                        Campo("Cédula", borrador.cedula, editable) { borrador.cedula = it }
-                        Campo("Departamento", borrador.departamento, editable) { borrador.departamento = it }
-                        if (detallada) Campo("Ficha", borrador.ficha, editable) { borrador.ficha = it }
-                        Campo("Responsable", borrador.responsable, editable) { borrador.responsable = it }
+                        Campo("Empleado", borrador.empleado, editarBorrador) { borrador.empleado = it }
+                        Campo("Cédula", borrador.cedula, editarBorrador) { borrador.cedula = it }
+                        Campo("Departamento", borrador.departamento, editarBorrador) { borrador.departamento = it }
+                        if (detallada) Campo("Ficha", borrador.ficha, editarBorrador) { borrador.ficha = it }
+                        Campo("Responsable", borrador.responsable, editarBorrador) { borrador.responsable = it }
                     }
                     itemsIndexed(borrador.lineas) { indice, linea ->
-                        EditorLinea(indice, linea, if (detallada) detalladas else rapidas, detallada, editable,
+                        EditorLinea(indice, linea, if (detallada) detalladas else rapidas, detallada, editarBorrador,
                             quitar = if (borrador.lineas.size > 1) {
                                 { borrador.lineas = borrador.lineas - linea }
                             } else null)
                     }
                     item {
-                        OutlinedButton(enabled = editable, onClick = { borrador.lineas = borrador.lineas + Linea() }) {
+                        OutlinedButton(enabled = editarBorrador, onClick = { borrador.lineas = borrador.lineas + Linea() }) {
                             Text("Añadir herramienta")
                         }
-                        Campo("Observaciones generales", borrador.notas, editable, variasLineas = true) {
+                        Campo("Observaciones generales", borrador.notas, editarBorrador, variasLineas = true) {
                             borrador.notas = it
                         }
                         if (detallada) {
-                            Campo("Declaración", borrador.declaracion ?: modelo.declaracion.orEmpty(), editable, true) {
+                            Campo("Declaración", borrador.declaracion ?: modelo.declaracion.orEmpty(), editarBorrador, true) {
                                 borrador.declaracion = it
                             }
                             if (modelo.declaracion == null) {
-                                TextButton(enabled = editable, onClick = modelo::cargar) { Text("Cargar declaración") }
+                                TextButton(enabled = editarBorrador, onClick = modelo::cargar) { Text("Cargar declaración") }
                             }
                         }
                     }
@@ -155,12 +200,12 @@ fun Almacen(modelo: AlmacenModelo, abrirAjustes: () -> Unit) {
                     if (gestion == null) {
                         item {
                             Text("Recepciones con herramientas pendientes", style = MaterialTheme.typography.titleLarge)
-                            TextButton(enabled = editable, onClick = modelo::cargar) { Text("Actualizar pendientes") }
-                            if (modelo.pendientes.isEmpty()) Text("Sin recepciones pendientes en la lista.")
+                            TextButton(enabled = editarBorrador, onClick = modelo::cargar) { Text("Actualizar pendientes") }
+                            if (modelo.pendientes?.isEmpty() == true) Text("Sin recepciones pendientes en la lista.")
                         }
-                        itemsIndexed(modelo.pendientes, key = { _, movimiento -> movimiento.id }) { _, movimiento ->
+                        itemsIndexed(modelo.pendientes.orEmpty(), key = { _, movimiento -> movimiento.id }) { _, movimiento ->
                             OutlinedButton(
-                                enabled = editable,
+                                enabled = editarBorrador,
                                 onClick = { modelo.gestion = Gestion(movimiento) },
                                 modifier = Modifier.fillMaxWidth(),
                             ) { Text("${movimiento.codigo} · ${movimiento.empleado.orEmpty()} · ${movimiento.pendientes.orEmpty().size} pendientes") }
@@ -168,7 +213,7 @@ fun Almacen(modelo: AlmacenModelo, abrirAjustes: () -> Unit) {
                     } else {
                         val entrega = gestion.entrega
                         item {
-                            TextButton(enabled = editable, onClick = { modelo.gestion = null; modelo.cargar() }) {
+                            TextButton(enabled = editarBorrador, onClick = { modelo.gestion = null; modelo.cargar() }) {
                                 Text("Volver a pendientes")
                             }
                             Text("${entrega.codigo} · ${entrega.empleado.orEmpty()}", style = MaterialTheme.typography.titleLarge)
@@ -182,7 +227,7 @@ fun Almacen(modelo: AlmacenModelo, abrirAjustes: () -> Unit) {
                             if (gestion.admiteCambio) {
                                 Opciones(
                                     "Operación", if (gestion.cambio) "Cambio" else "Devolución",
-                                    listOf("Devolución", "Cambio"), editable,
+                                    listOf("Devolución", "Cambio"), editarBorrador,
                                 ) { gestion.cambio = it == "Cambio" }
                             }
                             Text("Líneas pendientes", style = MaterialTheme.typography.titleMedium)
@@ -190,13 +235,13 @@ fun Almacen(modelo: AlmacenModelo, abrirAjustes: () -> Unit) {
                         itemsIndexed(gestion.regresos, key = { _, regreso -> checkNotNull(regreso.herramienta.id) }) { _, regreso ->
                             val herramienta = regreso.herramienta
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Checkbox(regreso.seleccionado, { regreso.seleccionado = it }, enabled = editable)
+                                Checkbox(regreso.seleccionado, { regreso.seleccionado = it }, enabled = editarBorrador)
                                 Text("${herramienta.cantidad ?: "1"} × ${herramienta.descripcion.orEmpty()}")
                             }
                             herramienta.observaciones?.takeIf(String::isNotBlank)?.let { Text(it) }
                             if (regreso.seleccionado) {
-                                Opciones("Condición de regreso", regreso.estado, rapidas, editable) { regreso.estado = it }
-                                Campo("Observaciones de regreso", regreso.notas, editable) { regreso.notas = it }
+                                Opciones("Condición de regreso", regreso.estado, rapidas + listOfNotNull(herramienta.estado?.takeIf(String::isNotBlank)), editarBorrador) { regreso.estado = it }
+                                Campo("Observaciones de regreso", regreso.notas, editarBorrador) { regreso.notas = it }
                             } else {
                                 herramienta.estado?.takeIf(String::isNotBlank)?.let { Text(it) }
                             }
@@ -205,19 +250,19 @@ fun Almacen(modelo: AlmacenModelo, abrirAjustes: () -> Unit) {
                             item { Text("Herramientas que recibe", style = MaterialTheme.typography.titleMedium) }
                             itemsIndexed(gestion.nuevas) { indice, linea ->
                                 EditorLinea(indice, linea, detalladas,
-                                    true, editable, quitar = if (gestion.nuevas.size > 1) {
+                                    true, editarBorrador, quitar = if (gestion.nuevas.size > 1) {
                                         { gestion.nuevas = gestion.nuevas - linea }
                                     } else null)
                             }
                             item {
-                                OutlinedButton(enabled = editable, onClick = { gestion.nuevas = gestion.nuevas + Linea() }) {
+                                OutlinedButton(enabled = editarBorrador, onClick = { gestion.nuevas = gestion.nuevas + Linea() }) {
                                     Text("Añadir herramienta nueva")
                                 }
                             }
                         }
                         item {
-                            Campo("Responsable", gestion.responsable, editable) { gestion.responsable = it }
-                            Campo("Observaciones generales", gestion.notas, editable, true) { gestion.notas = it }
+                            Campo("Responsable", gestion.responsable, editarBorrador) { gestion.responsable = it }
+                            Campo("Observaciones generales", gestion.notas, editarBorrador, true) { gestion.notas = it }
                         }
                     }
                 }
@@ -242,6 +287,26 @@ fun Almacen(modelo: AlmacenModelo, abrirAjustes: () -> Unit) {
                 TextButton(onClick = { cancelar = null; modelo.cancelar(id) }) { Text("Cancelar movimiento") }
             },
             dismissButton = { TextButton(onClick = { cancelar = null }) { Text("Conservar movimiento") } },
+        )
+    }
+    if (confirmar) {
+        val idConfirmado = identificador.trim().toLongOrNull()
+        AlertDialog(
+            onDismissRequest = { confirmar = false },
+            title = { Text("Confirmar el movimiento registrado") },
+            text = {
+                Column {
+                    Text("Verifica el código con la tablet o el historial. Si no se propone una coincidencia, indica el ID del movimiento.")
+                    Campo("ID del movimiento", identificador, editable) { identificador = it }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = editable && idConfirmado != null && idConfirmado > 0, onClick = {
+                    confirmar = false
+                    idConfirmado?.let { modelo.confirmarRegistrado(it) }
+                }) { Text("Confirmar y seguir movimiento") }
+            },
+            dismissButton = { TextButton(onClick = { confirmar = false }) { Text("Volver") } },
         )
     }
     if (repetir) {

@@ -22,15 +22,21 @@ class ClienteApi(
         require(credencial.isBlank() || origen.startsWith("https://")) { "La credencial requiere HTTPS." }
     }
 
-    fun comprobarAcceso() {
-        comprobarSalud()
-        activo()
-    }
-
     private fun comprobarSalud() {
         if (pedir("/api/salud").asJsonObject.get("ok")?.asBoolean != true) {
             throw IOException("El servidor no informó que está disponible.")
         }
+    }
+
+    fun comprobarAcceso() {
+        comprobarSalud()
+        if (credencial.isNotBlank()) {
+            val rol = pedir("/api/dispositivos/sesion").asJsonObject.get("rol")
+            if (rol?.takeIf { it.isJsonPrimitive }?.asString != "operacion") {
+                throw ErrorApi(403, "PERMISO_DENEGADO", "Almacén requiere una credencial de operación.")
+            }
+        }
+        activo()
     }
 
     fun comprobarTablet(): String {
