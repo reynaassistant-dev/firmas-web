@@ -3,8 +3,9 @@ package co.firmas.almacen
 import co.firmas.comun.ClienteApi
 import co.firmas.comun.Herramienta
 import co.firmas.comun.Movimiento
-import com.sun.net.httpserver.HttpServer
-import java.net.InetSocketAddress
+import java.net.InetAddress
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -14,6 +15,10 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -32,33 +37,32 @@ class AlmacenModeloTest {
             "herramientas":[{"id":1,"descripcion":"Pinza sintética","cantidad":"1","estado":"Excelente"}]}
         """.trimIndent()
         val firmado = enviado.replace("esperando", "firmado")
-        val servidor = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        val activo = java.util.concurrent.atomic.AtomicReference(anterior)
-        val altas = java.util.concurrent.atomic.AtomicInteger()
-        servidor.createContext("/") { intercambio ->
-            val (estado, cuerpo) = when (intercambio.requestURI.path) {
-                "/api/activo" -> 200 to activo.get()
-                "/api/movimientos/1/estado" -> 200 to anterior.replace("esperando", "firmado")
-                "/api/movimientos/2/estado" -> 200 to firmado
-                "/api/movimientos" -> {
-                    altas.incrementAndGet()
-                    activo.set(enviado)
-                    500 to """{"error":"Respuesta simulada perdida después de guardar"}"""
+        val activo = AtomicReference(anterior)
+        val altas = AtomicInteger()
+        val servidor = MockWebServer()
+        servidor.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val (estado, cuerpo) = when (request.path) {
+                    "/api/activo" -> 200 to activo.get()
+                    "/api/movimientos/1/estado" -> 200 to anterior.replace("esperando", "firmado")
+                    "/api/movimientos/2/estado" -> 200 to firmado
+                    "/api/movimientos" -> {
+                        altas.incrementAndGet()
+                        activo.set(enviado)
+                        500 to """{"error":"Respuesta simulada perdida después de guardar"}"""
+                    }
+                    else -> 404 to "{}"
                 }
-                else -> 404 to "{}"
+                return MockResponse().setResponseCode(estado)
+                    .setHeader("Content-Type", "application/json").setBody(cuerpo)
             }
-            val bytes = cuerpo.toByteArray()
-            intercambio.requestBody.use { it.readBytes() }
-            intercambio.responseHeaders.set("Content-Type", "application/json")
-            intercambio.sendResponseHeaders(estado, bytes.size.toLong())
-            intercambio.responseBody.use { it.write(bytes) }
         }
-        servidor.start()
+        servidor.start(InetAddress.getByName("127.0.0.1"), 0)
         Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
         try {
             val modelo = AlmacenModelo()
             var marcaPersistida = false
-            modelo.conectar(ClienteApi("http://127.0.0.1:${servidor.address.port}", permitirHttpLocal = true),
+            modelo.conectar(ClienteApi("http://127.0.0.1:${servidor.port}", permitirHttpLocal = true),
                 false, false) { marcaPersistida = it; true }
             assertTrue(modelo.sondear())
             activo.set("null")
@@ -90,7 +94,7 @@ class AlmacenModeloTest {
             assertEquals(1, altas.get())
         } finally {
             Dispatchers.resetMain()
-            servidor.stop(0)
+            servidor.shutdown()
         }
     }
 
