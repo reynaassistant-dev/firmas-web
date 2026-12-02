@@ -31,27 +31,24 @@ Solo puede haber **un movimiento activo a la vez**: enviar uno nuevo cancela el 
 
 ## Arranque con Docker
 
+Copie `.env.ejemplo` a `.env` y complete la configuración de roles indicada
+en la tabla de variables. Si falta configuración, el proceso termina con
+un error antes de escuchar.
+
 ```bash
 cd firmas-web
 docker compose up -d --build
 ```
 
-- Operador: `http://localhost:8090/`
-- Tablet:   `http://<IP-del-servidor>:8090/firmar`
-
-El puerto del equipo es el `8090` (dentro del contenedor sigue siendo el 3000). Si lo
-necesita en otro, cambie solo el numero de la izquierda en `docker-compose.yml`.
-
-Para saber qué IP poner en la tablet, en el servidor Windows:
-
-```powershell
-ipconfig | Select-String IPv4
-```
-
-La tablet debe estar en la misma red que el servidor. Conviene fijar la IP del servidor
-en el router para que la dirección no cambie.
+El Compose base publica el puerto 8090. En modo roles el panel y la API móvil
+requieren sus hostnames configurados y validan la sesión. El túnel fijo retira
+ese puerto publicado.
 
 ### Sin Docker
+
+Para el cliente web de contingencia, exporte `ACCESO_MODO=legado` y una
+`CLAVE_ACCESO` propia en el entorno del proceso. Para roles, exporte
+`ACCESO_MODO=roles` y las variables de Access y de host de la tabla.
 
 ```bash
 npm install
@@ -66,6 +63,11 @@ cualquier red, no solo desde la wifi de la planta.
 
 ### URL temporal (para compartir o probar)
 
+Para continuar usando el cliente anterior con el túnel rápido, defina
+`ACCESO_MODO=legado` y `CLAVE_ACCESO` en `.env`. El archivo adicional del
+túnel rápido pasa la clave al servicio y la exige antes de arrancar.
+
+
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.tunel.yml up -d
 docker logs firmas-tunel | grep trycloudflare
@@ -79,35 +81,32 @@ no para dejarla puesta en la tablet.
 
 Necesita una cuenta de Cloudflare con un dominio:
 
-1. En *Cloudflare Zero Trust → Networks → Tunnels*, cree un túnel y copie su token.
-2. Póngalo en `.env` como `CLOUDFLARE_TUNNEL_TOKEN=...`
-3. En el panel del túnel, apunte el hostname público a `http://firmas:3000`.
-4. `docker compose -f docker-compose.yml -f docker-compose.tunel-fijo.yml up -d`
+1. Cree un túnel con nombre y complete `CLOUDFLARE_TUNNEL_TOKEN` en `.env`.
+2. Apunte `HOST_PANEL` y `HOST_MOVIL` a `http://firmas:3000` conservando
+   el encabezado `Host`. Proteja el hostname del panel con Cloudflare Access.
+3. Complete `ACCESS_EMISOR`, `ACCESS_AUDIENCIA` y `ACCESS_ADMINISTRADORES`.
+   Use `ACCESS_OPERADORES` para las cuentas individuales de operación.
+4. Configure el límite de vinculación por cliente en el borde y desactive la
+   caché de la aplicación en ambos hosts.
+5. Ejecute `docker compose -f docker-compose.yml -f docker-compose.tunel-fijo.yml up -d`.
 
-Sobre esto se puede activar **Cloudflare Access** para exigir correo corporativo antes
-de llegar siquiera a la aplicación.
+El Compose de túnel fijo selecciona el modo roles. Complete el corte operativo
+cuando estén disponibles los perfiles Android de operación y firma de #15 y #16.
+El cliente web anterior usa el modo legado.
 
-## Código de acceso
+Cambiar las listas de acceso exige reiniciar el servicio. Retirar una cuenta
+en Cloudflare Access deja vigentes los JWT ya emitidos hasta que caduquen,
+mientras la cuenta siga autorizada en Express. Configure sesiones cortas.
+En el piloto, conserve los logs de auditoría fuera del contenedor para que
+sobrevivan a su recreación.
 
-`CLAVE_ACCESO` en el archivo `.env` protege toda la aplicación. Los túneles la exigen:
-sin ella el `docker compose` se niega a arrancar, porque `/registros` muestra nombres y
-cédulas y una URL pública la puede abrir cualquiera.
+## Código de acceso de contingencia
 
-- La pantalla de entrada es un **teclado numérico en pantalla**, así que la tablet
-  tampoco necesita el teclado del sistema para escribir el código.
-- La sesión dura 30 días en una cookie: la tablet se identifica una vez y ya.
-- Ocho intentos fallidos por IP en diez minutos y esa IP queda frenada.
-- Cambiar la clave caduca todas las sesiones abiertas.
-
-Sin `CLAVE_ACCESO` la aplicación queda abierta, que es lo razonable dentro de la red
-interna. Al publicarla, deja de serlo.
-
-### Antes de dejarla publicada
-
-- Cambie el código por uno propio en `.env` y reinicie (`docker compose ... up -d`).
-- Un código de 6 dígitos frena a un curioso, no a un atacante con tiempo. Para uso
-  serio, ponga Cloudflare Access encima del túnel fijo.
-- La URL temporal es pública: quien la tenga solo necesita el código.
+En modo legado, `CLAVE_ACCESO` habilita el teclado numérico de entrada y una
+cookie de sesión de 30 días. Ocho intentos fallidos por IP en diez minutos
+activan el freno de intentos. Cambiar la clave caduca las sesiones abiertas.
+El Compose base admite la configuración de roles. La habilitación de la clave
+desde ese Compose está pendiente de decisión.
 
 ## Aviso sobre los avisos en vivo
 
@@ -232,11 +231,17 @@ así se duerme, al despertar la pantalla se resincroniza sola.
 | `PORT`                    | `3000`      | Puerto del servidor |
 | `DATA_DIR`                | `/datos`    | Dónde viven la base y los PNG |
 | `TZ`                      | —           | Zona horaria de las fechas (`America/Bogota` en el compose) |
-| `CLAVE_ACCESO`            | vacío       | Código de entrada. Vacío = abierto. Obligatorio con túnel |
+| `ACCESO_MODO` | Legado si solo hay clave | `roles` o `legado`. Obligatorio cuando se configura alguna variable de roles. El túnel fijo selecciona `roles`. |
+| `CLAVE_ACCESO` | vacío | Código de entrada obligatorio en modo legado. El túnel rápido lo pasa al servicio. |
+| `HOST_PANEL`, `HOST_MOVIL` | vacío | Dos hostnames distintos y obligatorios en modo roles, sin esquema, puerto ni ruta. |
+| `ACCESS_EMISOR` | vacío | URL HTTPS del equipo de Cloudflare Access. Obligatoria en modo roles. |
+| `ACCESS_AUDIENCIA` | vacío | AUD de la aplicación de Access. Obligatoria en modo roles. |
+| `ACCESS_ADMINISTRADORES` | vacío | Lista de cuentas separadas por coma. En modo roles se exige al menos una. |
+| `ACCESS_OPERADORES` | vacío | Lista opcional de cuentas de operación separadas por coma. |
 | `CLOUDFLARE_TUNNEL_TOKEN` | vacío       | Token del túnel fijo (solo `docker-compose.tunel-fijo.yml`) |
 
 Se definen en el archivo `.env` junto al `docker-compose.yml`. Hay una plantilla en
-`.env.ejemplo`. **El `.env` no se sube a git ni entra en la imagen**: lleva el código.
+`.env.ejemplo`. El archivo `.env` queda fuera de Git y de la imagen porque contiene la configuración privada.
 
 ## Notas técnicas
 

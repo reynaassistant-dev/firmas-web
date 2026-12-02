@@ -10,6 +10,13 @@ services:
       - "8090:3000"
     environment:
       TZ: America/Bogota
+      ACCESO_MODO:
+      HOST_PANEL:
+      HOST_MOVIL:
+      ACCESS_EMISOR:
+      ACCESS_AUDIENCIA:
+      ACCESS_ADMINISTRADORES:
+      ACCESS_OPERADORES:
     volumes:
       # Firmas y base de datos persisten aqui: respaldar esta carpeta es respaldar todo.
       - ./data:/datos

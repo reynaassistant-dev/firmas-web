@@ -1,5 +1,10 @@
 'use strict';
 
+/**
+ * Puerta de acceso para la API y los archivos estáticos.
+ * El modo roles valida sesiones de Access y credenciales de tablet.
+ * El modo legado conserva el teclado numérico para la contingencia web.
+ */
 const crypto = require('crypto');
 
 const CLAVE = String(process.env.CLAVE_ACCESO || '').trim();
@@ -189,12 +194,12 @@ function error(res, estado, codigo, mensaje) {
 }
 
 function auditar(accion, identidad, dispositivoId, movimientoId) {
-  console.log(JSON.stringify({ accion, rol: identidad.rol, sujeto: identidad.sujeto, dispositivoId, movimientoId }));
+  console.log(JSON.stringify({ fecha: new Date().toISOString(), accion, rol: identidad.rol, sujeto: identidad.sujeto, dispositivoId, movimientoId }));
 }
 
 function prepararDispositivos(db) {
   const disponible = db.prepare(`
-    SELECT id FROM dispositivos
+    SELECT id, codigo_caduca FROM dispositivos
     WHERE revocado_en IS NULL AND (credencial_hash IS NOT NULL OR codigo_caduca > ?)
   `);
   const insertar = db.prepare('INSERT INTO dispositivos (id, codigo_hash, codigo_caduca) VALUES (?, ?, ?)');
@@ -227,6 +232,11 @@ function prepararDispositivos(db) {
 
   return {
     emitir: () => emitir.immediate(),
+    listar: () => disponible.all(Date.now()).map(({ id, codigo_caduca }) => ({
+      dispositivoId: id,
+      estado: codigo_caduca === null ? 'vinculado' : 'pendiente',
+      caduca: codigo_caduca === null ? null : new Date(codigo_caduca).toISOString(),
+    })),
     vincular(codigo) {
       const credencial = crypto.randomBytes(32).toString('base64url');
       const fila = consumir.get(hash(credencial), hash(codigo), Date.now());
@@ -241,24 +251,36 @@ function prepararDispositivos(db) {
   };
 }
 
+class ClavesAccessNoDisponibles extends Error {}
+
 function prepararAccess() {
-  const emisor = process.env.ACCESS_EMISOR;
-  const audiencia = process.env.ACCESS_AUDIENCIA;
+  const emisor = process.env.ACCESS_EMISOR?.trim();
+  const audiencia = process.env.ACCESS_AUDIENCIA?.trim();
   const cuentas = (variable) => new Set((process.env[variable] || '').split(',')
     .map((email) => email.trim().toLowerCase()).filter(Boolean));
   const administradores = cuentas('ACCESS_ADMINISTRADORES');
   const operadores = cuentas('ACCESS_OPERADORES');
 
-  if (!emisor && !audiencia) return async () => null;
-  if (!audiencia || !/^https:\/\/[a-z0-9-]+\.cloudflareaccess\.com$/.test(emisor || '')) {
-    throw new Error('Configure el emisor HTTPS de Cloudflare Access y la audiencia de la aplicación');
+  if (!/^https:\/\/[a-z0-9-]+\.cloudflareaccess\.com$/.test(emisor || '')) {
+    throw new Error('Configure ACCESS_EMISOR con la URL HTTPS del equipo de Cloudflare Access');
   }
+  if (!audiencia) throw new Error('Configure ACCESS_AUDIENCIA con el AUD de la aplicación');
+  if (!administradores.size) throw new Error('Configure al menos una cuenta en ACCESS_ADMINISTRADORES');
   if ([...administradores].some((email) => operadores.has(email))) {
     throw new Error('Cada cuenta de Access debe tener un solo rol');
   }
-  const verificador = import('jose').then(({ createRemoteJWKSet, jwtVerify }) => {
+  const verificador = import('jose').then(({ createRemoteJWKSet, jwtVerify, errors }) => {
     const claves = createRemoteJWKSet(new URL('/cdn-cgi/access/certs', emisor));
-    return (token) => jwtVerify(token, claves, {
+    const resolver = async (...argumentos) => {
+      try {
+        return await claves(...argumentos);
+      } catch (err) {
+        if (err instanceof errors.JWKSNoMatchingKey || err instanceof errors.JWKSMultipleMatchingKeys ||
+            err instanceof errors.JOSENotSupported) throw err;
+        throw new ClavesAccessNoDisponibles();
+      }
+    };
+    return (token) => jwtVerify(token, resolver, {
       issuer: emisor,
       audience: audiencia,
       algorithms: ['RS256'],
@@ -271,7 +293,8 @@ function prepararAccess() {
     let payload;
     try {
       ({ payload } = await (await verificador)(token));
-    } catch {
+    } catch (err) {
+      if (err instanceof ClavesAccessNoDisponibles) throw err;
       return null;
     }
     if (typeof payload.email !== 'string' || typeof payload.sub !== 'string' || !payload.sub) return null;
@@ -288,7 +311,7 @@ const pngFirma = /^\/firmas\/[\w.-]+\.png$/;
 const recursos = /^\/(css|js)\/[\w.-]+\.(css|js)$/;
 
 const lecturasOperacion = new Set(['/api/declaraciones', '/api/entregas-pendientes']);
-const lecturasAdmin = new Set(['/api/historial', '/api/movimientos', '/api/export.xlsx']);
+const lecturasAdmin = new Set(['/api/dispositivos', '/api/historial', '/api/movimientos', '/api/export.xlsx']);
 const pantallasOperacion = new Set(['/', '/index', '/index.html', '/detallada', '/detallada.html']);
 const pantallasAdmin = new Set(['/registros', '/registros.html']);
 
@@ -311,11 +334,16 @@ function permiso(ruta, metodo) {
 }
 
 function instalarRoles(app, store, json) {
-  const dispositivos = prepararDispositivos(store.db);
+  const panel = process.env.HOST_PANEL?.trim().toLowerCase();
+  const movil = process.env.HOST_MOVIL?.trim().toLowerCase();
+  for (const [variable, host] of [['HOST_PANEL', panel], ['HOST_MOVIL', movil]]) {
+    if (!host || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/.test(host)) {
+      throw new Error(`Configure ${variable} con un hostname sin esquema, puerto ni ruta`);
+    }
+  }
+  if (panel === movil) throw new Error('El panel y la API móvil requieren hosts distintos');
   const identificarAccess = prepararAccess();
-  const panel = process.env.HOST_PANEL;
-  const movil = process.env.HOST_MOVIL;
-  if (panel && panel === movil) throw new Error('El panel y la API móvil requieren hosts distintos');
+  const dispositivos = prepararDispositivos(store.db);
   const firmaReferenciada = store.db.prepare(`
     SELECT 1 FROM movimientos WHERE estado = 'firmado'
     AND (firma_empleado = ? OR firma_responsable = ?) LIMIT 1
@@ -330,13 +358,13 @@ function instalarRoles(app, store, json) {
     const metodo = req.method;
     if (ruta === '/api/salud' && ['GET', 'HEAD'].includes(metodo)) return next();
 
-    const host = req.hostname;
-    const esMovil = Boolean(movil && host === movil);
+    const host = req.hostname?.toLowerCase();
+    const esMovil = host === movil;
     if (esMovil) {
       const visible = (ruta === vinculacion && metodo === 'POST') ||
         (permiso(ruta, metodo).some((rol) => rol !== ADMIN) && ruta.startsWith('/api/') && ruta !== '/api/eventos');
       if (!visible) return error(res, 404, 'NO_ENCONTRADO', 'Recurso no disponible');
-    } else if ((panel && host !== panel) || (movil && ruta === vinculacion)) {
+    } else if (host !== panel || ruta === vinculacion) {
       return error(res, 404, 'NO_ENCONTRADO', 'Recurso no disponible');
     }
 
@@ -391,6 +419,10 @@ function instalarRoles(app, store, json) {
       }
       next();
     } catch (err) {
+      if (err instanceof ClavesAccessNoDisponibles) {
+        console.error('No se pudieron obtener las claves públicas de Cloudflare Access');
+        return error(res, 503, 'ACCESO_NO_DISPONIBLE', 'No se pudo verificar la sesión en este momento');
+      }
       next(err);
     }
   });
@@ -406,6 +438,9 @@ function instalarRoles(app, store, json) {
     res.json(resultado);
   });
 
+  app.get('/api/dispositivos', (req, res) => {
+    res.json({ dispositivos: dispositivos.listar() });
+  });
   app.post('/api/dispositivos/codigos', (req, res) => {
     const resultado = dispositivos.emitir();
     if (!resultado) {
@@ -437,9 +472,16 @@ function instalarRoles(app, store, json) {
 }
 
 function instalar(app, store, json) {
-  const modo = process.env.ACCESO_MODO || (activo() ? 'legado' : 'roles');
+  const explicito = process.env.ACCESO_MODO?.trim();
+  const hayVariablesDeRoles = Object.keys(process.env).some((variable) =>
+    variable.startsWith('ACCESS_') || variable === 'HOST_PANEL' || variable === 'HOST_MOVIL');
+  if (!explicito && (!activo() || hayVariablesDeRoles)) {
+    throw new Error('Defina ACCESO_MODO como roles o legado y configure las variables del modo elegido');
+  }
+  const modo = explicito || 'legado';
   if (modo === 'roles') return instalarRoles(app, store, json);
-  if (modo !== 'legado' || !activo()) throw new Error('El modo legado requiere CLAVE_ACCESO');
+  if (modo !== 'legado') throw new Error('ACCESO_MODO debe ser roles o legado');
+  if (!activo()) throw new Error('El modo legado requiere CLAVE_ACCESO');
   app.use('/entrar', json);
   instalarLegado(app);
   return (req, res, next) => next();
@@ -451,7 +493,7 @@ function movimientoVisible(req, mov) {
 }
 
 function errorSolicitud(err, req, res, next) {
-  if (err.status === 413) return error(res, 413, 'VALIDACION', 'El cuerpo supera el tamaño permitido');
+  if (err.status === 413) return error(res, 413, 'CUERPO_DEMASIADO_GRANDE', 'El cuerpo supera el tamaño permitido');
   if (err.status >= 400 && err.status < 500) {
     return error(res, err.status, 'VALIDACION', 'No se pudo leer la solicitud');
   }

@@ -27,10 +27,11 @@ enteros y las fechas de creación y firma son cadenas ISO 8601 en UTC.
 | `POST /api/movimientos/:id/firmar` | Tablet autorizada para el movimiento | `{firmaEmpleado, firmaResponsable}`, dos cadenas data URL `data:image/png;base64,...`. `200` con el movimiento firmado. Hoy la del responsable es opcional y el servidor decodifica sin comprobar el formato de imagen. |
 | `POST /api/movimientos/:id/cancelar` | Operación | Sin cuerpo. `200` y `{"ok":true}`. Solo cambia el ID indicado si está esperando. Hoy también devuelve éxito y emite un aviso si no modificó ninguna fila. |
 | `GET /api/eventos` | Sesiones autorizadas en LAN durante la transición | Sin cuerpo. SSE `text/event-stream`, con `latido` (`{}`) cada 8 s, `activo` (movimiento o `null`) y `firmado`. En modo roles, administración recibe avisos sin contenido y operación recibe el activo y un resumen de la firma. Android usa sondeo. |
+| `GET /api/dispositivos` | Administración, en el hostname del panel | Sin cuerpo. `200` con `{dispositivos: [{dispositivoId, estado, caduca}]}` y `Cache-Control: no-store`. El estado es `vinculado` con `caduca: null` o `pendiente` con la caducidad ISO 8601 del código. Devuelve una lista vacía si solo hay entradas revocadas o vencidas. Omite códigos, credenciales y sus huellas. |
 | `POST /api/dispositivos/codigos` | Administración | Sin cuerpo. `201` con `{dispositivoId, codigo, caduca}`. `409 DISPOSITIVO_OCUPADO` si ya hay una tablet vinculada o un código vigente. |
 | `POST /api/dispositivos/vincular` | Equipo en provisión con código de un solo uso | `{"codigo":"..."}` y `200` con `{dispositivoId, credencial}`. Un código vencido, consumido o desconocido devuelve `401`. Un exceso de solicitudes devuelve `429` con `Retry-After`. |
 | `GET /api/dispositivos/sesion` | Operación y tablet vinculada | Sin cuerpo. `200` con `{dispositivoId, rol}`. En operación, `dispositivoId` es `null`. |
-| `POST /api/dispositivos/:id/revocar` | Administración | Sin cuerpo. `200` con `{"ok":true}`. Acepta el ID entregado al emitir el código. |
+| `POST /api/dispositivos/:id/revocar` | Administración | Sin cuerpo. `200` con `{"ok":true}`. Acepta el ID de la lista o el entregado al emitir el código. |
 
 ## Identidad y provisión
 
@@ -50,12 +51,14 @@ enteros y las fechas de creación y firma son cadenas ISO 8601 en UTC.
 - Se admite una sola tablet vinculada. Sus movimientos son los creados desde
   la vinculación, incluso tras reiniciar. Vincular antes de abrir el primer turno.
   Si se pierde la respuesta de vinculación o se reemplaza el equipo, revocar el
-  ID entregado al emitir el código y emitir otro. Si queda un movimiento en
+  ID consultado en `GET /api/dispositivos` y emitir otro. Si queda un movimiento en
   espera asignado a la tablet anterior, operación lo cancela y vuelve a crearlo.
 - Con `ACCESO_MODO=legado` y `CLAVE_ACCESO`, el cliente de contingencia usa
   `POST /entrar` con `{clave}` y recibe la cookie anterior. Definir solo
   `CLAVE_ACCESO` también selecciona ese modo para los Compose anteriores.
-  Sin esa variable, el modo por defecto es `roles`.
+  Si hay variables de roles, se exige un modo explícito. En modo roles,
+  los hostnames, el emisor, la audiencia y una cuenta administrativa son
+  obligatorios. El servicio termina antes de escuchar si falta configuración.
 
 ## Túnel con nombre
 
@@ -67,7 +70,7 @@ Configurar fuera del repositorio `CLOUDFLARE_TUNNEL_TOKEN`, los hostnames
 `HOST_PANEL` y `HOST_MOVIL`, `ACCESS_EMISOR` (origen HTTPS del equipo
 Cloudflare Access), `ACCESS_AUDIENCIA` (AUD de la aplicación del panel),
 `ACCESS_ADMINISTRADORES` y `ACCESS_OPERADORES` (listas de correos separados
-por comas). Configurar Access en el panel con el proveedor corporativo y
+por comas, con al menos un administrador y operadores opcionales). Configurar Access en el panel con el proveedor corporativo y
 preservar el encabezado `Host` original hacia Express.
 [Validación de JWT de Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/).
 
@@ -144,11 +147,12 @@ cliente web durante la transición. Ejemplo de conflicto:
 | 404 | `NO_ENCONTRADO` | ID o recurso inexistente dentro del alcance autorizado. Actualizar la consulta. |
 | 409 | `MOVIMIENTO_ACTIVO` | Ya hay un turno ocupado. Conservar el borrador y consultar el activo. Esperar a que se resuelva o cancelar por ID con confirmación. |
 | 409 | `ESTADO_INCOMPATIBLE` | Firma o cancelación incompatible con el estado del movimiento. Consultar el estado por ID y usar el resultado definitivo. |
+| 413 | `CUERPO_DEMASIADO_GRANDE` | El cuerpo supera el límite de la ruta. Reducirlo antes de reenviar. |
+| 503 | `ACCESO_NO_DISPONIBLE` | Falló la consulta de claves públicas de Access. Reintentar más tarde conservando la sesión. |
 
 Los códigos estables y la normalización de errores corresponden a #13 y #14
 según la ruta. Hoy los manejadores de escritura y el PDF devuelven `400`
-con `{error}` incluso en varios conflictos o ID ausentes. Rutas ausentes y
-errores del parser pueden devolver HTML.
+con `{error}` incluso en varios conflictos o ID ausentes. Las rutas ausentes pueden devolver HTML.
 
 - Las lecturas y descargas se pueden repetir. Para el activo, consultar al
   abrir, despertar o recuperar conexión y cada 3 s en primer plano. Mantener

@@ -329,13 +329,47 @@ test('Acceso actual con clave sintética compartida', async (t) => {
   }, { clave, entrar: false });
 });
 
+const entornoRoles = {
+  ACCESO_MODO: 'roles',
+  ACCESS_EMISOR: 'https://contrato-sintetico.cloudflareaccess.com',
+  ACCESS_AUDIENCIA: 'audiencia-sintetica',
+  ACCESS_ADMINISTRADORES: 'administracion@contrato.invalid',
+  HOST_PANEL: 'panel.contrato.invalid',
+  HOST_MOVIL: 'movil.contrato.invalid',
+};
+
+test('El arranque rechaza configuraciones incompletas antes de escuchar', async (t) => {
+  const casos = [
+    ['Compose base sin configurar', '', {}, /ACCESO_MODO/],
+    ['Roles sin modo con clave', '123456', { ...entornoRoles, ACCESO_MODO: undefined }, /ACCESO_MODO/],
+    ['Roles con modo vacío', '123456', { ...entornoRoles, ACCESO_MODO: '' }, /ACCESO_MODO/],
+    ['Solo una lista de operadores', '123456', { ACCESS_OPERADORES: 'operador@contrato.invalid' }, /ACCESO_MODO/],
+    ['Hosts iguales con distinta capitalización', '', { ...entornoRoles, HOST_PANEL: entornoRoles.HOST_MOVIL.toUpperCase() }, /hosts distintos/],
+    ...['HOST_PANEL', 'HOST_MOVIL', 'ACCESS_EMISOR', 'ACCESS_AUDIENCIA', 'ACCESS_ADMINISTRADORES']
+      .map((variable) => [variable, '', { ...entornoRoles, [variable]: ' ' }, new RegExp(variable)]),
+  ];
+  for (const [nombre, clave, env, error] of casos) {
+    await t.test(nombre, async (caso) => {
+      const datos = await fs.mkdtemp(path.join(os.tmpdir(), 'firmas-arranque-'));
+      caso.after(() => fs.rm(datos, { recursive: true, force: true }));
+      await assert.rejects(
+        conServidor(datos, () => assert.fail('El servidor empezó a escuchar'), { clave, env, entrar: false }),
+        (fallo) => {
+          assert.match(fallo.message, /Servidor terminó \(1\)/);
+          assert.match(fallo.message, error);
+          return true;
+        },
+      );
+    });
+  }
+});
+
 test('Roles, vinculación de un solo uso, persistencia y revocación', async (t) => {
   const { generateKeyPair, exportJWK, SignJWT } = await import('jose');
   const { privateKey, publicKey } = await generateKeyPair('RS256');
   const jwk = { ...await exportJWK(publicKey), kid: 'sintetica', alg: 'RS256' };
-  const emisor = 'https://contrato-sintetico.cloudflareaccess.com';
-  const audiencia = 'audiencia-sintetica';
-  const admin = 'administracion@contrato.invalid';
+  const { ACCESS_EMISOR: emisor, ACCESS_AUDIENCIA: audiencia, HOST_PANEL: panel, HOST_MOVIL: movil } = entornoRoles;
+  const admin = entornoRoles.ACCESS_ADMINISTRADORES;
   const operador = 'operacion@contrato.invalid';
   const token = (email, aud = audiencia, exp = '5m') => new SignJWT({ email })
     .setProtectedHeader({ alg: 'RS256', kid: jwk.kid })
@@ -347,14 +381,11 @@ test('Roles, vinculación de un solo uso, persistencia y revocación', async (t)
   ]);
   const datos = await fs.mkdtemp(path.join(os.tmpdir(), 'firmas-roles-'));
   t.after(() => fs.rm(datos, { recursive: true, force: true }));
-  const panel = 'panel.contrato.invalid';
-  const movil = 'movil.contrato.invalid';
   const configuracion = {
     entrar: false,
     env: {
-      ACCESO_MODO: 'roles', ACCESS_EMISOR: emisor, ACCESS_AUDIENCIA: audiencia,
-      ACCESS_ADMINISTRADORES: admin, ACCESS_OPERADORES: operador,
-      HOST_PANEL: panel, HOST_MOVIL: movil,
+      ...entornoRoles, ACCESS_OPERADORES: operador,
+      HOST_PANEL: panel.toUpperCase(),
     },
     preparar: `
       global.fetch = async (url) => {
@@ -382,6 +413,12 @@ test('Roles, vinculación de un solo uso, persistencia y revocación', async (t)
     assert.equal((await administrar('/api/activo')).status, 403);
     assert.equal((await administrar('/api/movimientos', post(rapida))).status, 403);
     assert.equal((await operar('/api/historial')).status, 404);
+    assert.equal((await cliente(pedir, movil.toUpperCase(), {
+      'Cf-Access-Jwt-Assertion': jwtAdmin,
+    })('/api/historial')).status, 404);
+    assert.equal((await cliente(pedir, panel.toUpperCase(), {
+      'Cf-Access-Jwt-Assertion': jwtAdmin,
+    })('/api/historial')).status, 200);
     assert.equal((await operar('/api/export.xlsx')).status, 404);
     assert.equal((await operar('/api/entregas/1/pdf')).status, 404);
     assert.equal((await operar('/registros.html')).status, 404);
@@ -410,9 +447,19 @@ test('Roles, vinculación de un solo uso, persistencia y revocación', async (t)
     assert.deepEqual(await json(operar, '/api/dispositivos/sesion'), { rol: 'operacion', dispositivoId: null });
     const anterior = await alta(operar, rapida);
 
+    const lista = '/api/dispositivos';
+    assert.deepEqual(await json(administrar, lista), { dispositivos: [] });
+    assert.equal((await sinSesionPanel(lista)).status, 401);
+    assert.equal((await operarWeb(lista)).status, 403);
+    assert.equal((await operar(lista)).status, 404);
     const provision = await json(administrar, '/api/dispositivos/codigos', 201, post({}));
     assert.equal((await administrar('/api/dispositivos/codigos', post({}))).status, 409);
+    assert.deepEqual(await json(administrar, lista), {
+      dispositivos: [{ dispositivoId: provision.dispositivoId, estado: 'pendiente', caduca: provision.caduca }],
+    });
     const vincular = '/api/dispositivos/vincular';
+    assert.equal((await json(anonimo, vincular, 413, post({ codigo: 'x'.repeat(2048) }))).codigo,
+      'CUERPO_DEMASIADO_GRANDE');
     assert.equal((await administrar(vincular, post({ codigo: provision.codigo }))).status, 404);
     const solicitudes = await Promise.all([
       anonimo(vincular, post({ codigo: provision.codigo })),
@@ -425,6 +472,8 @@ test('Roles, vinculación de un solo uso, persistencia y revocación', async (t)
     assert.deepEqual(await json(tablet, '/api/dispositivos/sesion'), {
       rol: 'tablet', dispositivoId: vinculada.dispositivoId,
     });
+    assert.equal((await tablet(lista)).status, 404);
+    assert.equal((await cliente(pedir, panel, { authorization: 'Bearer ' + vinculada.credencial })(lista)).status, 403);
     const respuestaActivo = await tablet('/api/activo');
     assert.equal(respuestaActivo.headers.get('cache-control'), 'no-store');
     assert.equal(await respuestaActivo.json(), null);
@@ -460,7 +509,14 @@ test('Roles, vinculación de un solo uso, persistencia y revocación', async (t)
     const administrar = cliente(pedir, panel, { 'Cf-Access-Jwt-Assertion': jwtAdmin });
     const tablet = cliente(pedir, movil, { authorization: 'Bearer ' + vinculada.credencial });
     assert.equal((await tablet('/api/dispositivos/sesion')).status, 200);
-    assert.deepEqual(await json(administrar, `/api/dispositivos/${vinculada.dispositivoId}/revocar`, 200, post({})), { ok: true });
+    const listado = await administrar('/api/dispositivos');
+    assert.equal(listado.status, 200);
+    assert.equal(listado.headers.get('cache-control'), 'no-store');
+    const { dispositivos } = await listado.json();
+    assert.deepEqual(dispositivos, [{ dispositivoId: vinculada.dispositivoId, estado: 'vinculado', caduca: null }]);
+    assert.deepEqual(await json(administrar, `/api/dispositivos/${dispositivos[0].dispositivoId}/revocar`,
+      200, post({})), { ok: true });
+    assert.deepEqual(await json(administrar, '/api/dispositivos'), { dispositivos: [] });
     for (const ruta of ['/api/dispositivos/sesion', '/api/activo', `/api/movimientos/${movimiento.id}/estado`]) {
       assert.equal((await json(tablet, ruta, 401)).codigo, 'SESION_REQUERIDA');
     }
@@ -473,6 +529,7 @@ test('Roles, vinculación de un solo uso, persistencia y revocación', async (t)
       base.close();
     }
 
+    assert.deepEqual(await json(administrar, '/api/dispositivos'), { dispositivos: [] });
     const anonimo = cliente(pedir, movil);
     assert.equal((await anonimo('/api/dispositivos/vincular', post({ codigo: reemplazo.codigo }))).status, 401);
     assert.equal((await administrar('/api/dispositivos/codigos', post({}))).status, 201);
@@ -483,4 +540,10 @@ test('Roles, vinculación de un solo uso, persistencia y revocación', async (t)
     assert.equal(limitada.status, 429);
     assert.ok(Number(limitada.headers.get('retry-after')) > 0);
   }, configuracion);
+
+  await conServidor(datos, async (pedir) => {
+    const administrar = cliente(pedir, panel, { 'Cf-Access-Jwt-Assertion': jwtAdmin });
+    assert.equal((await json(administrar, '/api/historial', 503)).codigo, 'ACCESO_NO_DISPONIBLE');
+    assert.equal((await json(cliente(pedir, panel), '/api/historial', 401)).codigo, 'SESION_REQUERIDA');
+  }, { ...configuracion, preparar: 'global.fetch = async () => new Response(null, { status: 500 });' });
 });
