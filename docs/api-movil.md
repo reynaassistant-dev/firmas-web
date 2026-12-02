@@ -78,7 +78,9 @@ Un movimiento completo contiene:
 En historial, cada grupo tiene `{entrega, devoluciones, pendientes, ciclo}`.
 Hay hasta 200 grupos de recepciones sin cancelar, ordenados por ID descendente.
 El panel consulta `GET /api/historial?completo=1` para obtener todos los grupos
-con el mismo orden y el indicador booleano `operacionWeb`.
+con el mismo orden y el indicador booleano `operacionWeb`. La consulta admite
+compresión y devuelve un `ETag`. Si el panel envía esa versión en
+`If-None-Match` y el historial sigue igual, recibe `304` sin cuerpo.
 `devoluciones` agrupa devoluciones y cambios sin cancelar por ID ascendente,
 incluidos los que esperan firma. `sueltas` conserva los registros antiguos sin
 recepción vinculada. `entrega.herramientas` incluye las incorporadas en cambios

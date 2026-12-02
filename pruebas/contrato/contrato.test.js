@@ -7,6 +7,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
+const { runInNewContext } = require('node:vm');
 
 const Database = require('better-sqlite3');
 const Excel = require('exceljs');
@@ -40,7 +41,7 @@ const detallada = {
   ],
 };
 
-async function conServidor(datos, ejecutar, clave = '', retirarOperacion = '') {
+async function conServidor(datos, ejecutar, clave = '', retirarOperacion = '', limiteArchivos = false) {
   // El sistema asigna y reserva el puerto en la misma operación de escucha.
   // Interceptamos listen únicamente en el hijo para limitarlo a loopback.
   const arranque = `
@@ -52,7 +53,12 @@ async function conServidor(datos, ejecutar, clave = '', retirarOperacion = '') {
     };
     require('./server');
   `;
-  const hijo = spawn(process.execPath, ['-e', arranque], {
+  const limitar = limiteArchivos && process.platform === 'linux';
+  const comando = limitar ? '/bin/sh' : process.execPath;
+  const argumentos = limitar
+    ? ['-c', 'ulimit -n 128 && exec "$@"', 'servidor', process.execPath, '-e', arranque]
+    : ['-e', arranque];
+  const hijo = spawn(comando, argumentos, {
     cwd: raiz,
     env: { DATA_DIR: datos, CLAVE_ACCESO: clave, RETIRAR_OPERACION_WEB: retirarOperacion, TZ: 'America/Bogota' },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
@@ -310,7 +316,7 @@ test('Acceso actual con clave sintética compartida', async (t) => {
 test('La operación web continúa hasta activar el corte', async (t) => {
   const datos = await fs.mkdtemp(path.join(os.tmpdir(), 'firmas-corte-'));
   t.after(() => fs.rm(datos, { recursive: true, force: true }));
-  const paginas = ['/rapida', '/detallada', '/detallada.html', '/firmar', '/firmar.html', '/index.html'];
+  const paginas = ['/rapida', '/detallada', '/detallada.html', '/firmar', '/firmar.html', '/index.html', '/index'];
 
   await conServidor(datos, async (pedir) => {
     for (const ruta of paginas) assert.equal((await pedir(ruta)).status, 200, ruta);
@@ -319,7 +325,8 @@ test('La operación web continúa hasta activar el corte', async (t) => {
   });
 
   await conServidor(datos, async (pedir) => {
-    for (const ruta of [...paginas, '/%66irmar.html', '/%2Fdetallada.html', '/%69ndex.html']) {
+    for (const ruta of [...paginas, '/%66irmar.html', '/%2Fdetallada.html', '/%69ndex.html', '/%5Cfirmar.html', '/css%5C..%5Cfirmar.html',
+      '/firmar.html::%24DATA', '/FIRMAR.HTML', '/detallada.html/', '//index']) {
       assert.equal((await pedir(ruta)).status, 404, ruta);
     }
     const inicio = await pedir('/', { redirect: 'manual' });
@@ -385,7 +392,21 @@ test('Historial completo y descargas con 1.001 recepciones, devolución y cambio
     const historial = await json(pedir, '/api/historial');
     assert.equal(historial.grupos.length, 200);
     assert.ok(!historial.grupos.some((g) => g.entrega.id === antigua.id));
-    const completo = await json(pedir, '/api/historial?completo=1');
+    const ruta = '/api/historial?completo=1';
+    const respuesta = await pedir(ruta, { headers: { 'Accept-Encoding': 'gzip' } });
+    assert.equal(respuesta.headers.get('content-encoding'), 'gzip');
+    const version = respuesta.headers.get('etag');
+    const opciones = { cache: 'no-store', headers: { 'If-None-Match': version } };
+    const completo = await respuesta.json();
+    const sinCambios = await pedir(ruta, opciones);
+    assert.equal(sinCambios.status, 304);
+    assert.equal(await sinCambios.text(), '');
+    const nueva = await alta(pedir, rapida);
+    const actualizado = await pedir(ruta, opciones);
+    assert.equal(actualizado.status, 200);
+    assert.notEqual(actualizado.headers.get('etag'), version);
+    assert.equal((await actualizado.json()).grupos[0].entrega.id, nueva.id);
+    await json(pedir, '/api/movimientos/' + nueva.id + '/cancelar', 200, post({}));
     assert.equal(completo.grupos.length, 1001);
     const grupo = completo.grupos.at(-1);
     assert.equal(grupo.entrega.id, antigua.id);
@@ -417,5 +438,98 @@ test('Historial completo y descargas con 1.001 recepciones, devolución y cambio
     assert.equal(contenido.subarray(0, 5).toString(), '%PDF-');
     assert.equal((await pedir('/api/entregas/99999/pdf')).status, 404);
     assert.equal((contenido.toString('latin1').match(/\/Type \/Page\b/g) || []).length, 5);
+  });
+});
+
+test('Los enlaces operativos están disponibles antes de recibir el historial', async (t) => {
+  const datos = await fs.mkdtemp(path.join(os.tmpdir(), 'firmas-panel-'));
+  t.after(() => fs.rm(datos, { recursive: true, force: true }));
+  for (const corte of ['', '1']) {
+    await conServidor(datos, async (pedir) => {
+      const html = await (await pedir('/registros')).text();
+      const enlaces = html.match(/<a [^>]*data-operacion[^>]*>/g) || [];
+      assert.equal(enlaces.length, 3);
+      for (const enlace of enlaces) assert.equal(enlace.includes('class="oculto"'), corte === '1');
+    }, '', corte);
+  }
+});
+
+test('El Excel conserva 8.800 firmas con un límite bajo de archivos abiertos', async (t) => {
+  const datos = await fs.mkdtemp(path.join(os.tmpdir(), 'firmas-excel-'));
+  t.after(() => fs.rm(datos, { recursive: true, force: true }));
+  await conServidor(datos, async (pedir) => {
+    const total = 4400;
+    await fs.writeFile(path.join(datos, 'firmas', 'sintetica.png'), png);
+    const base = new Database(path.join(datos, 'firmas.db'));
+    try {
+      const insertar = base.prepare(`
+        INSERT INTO movimientos (codigo, tipo, empleado, herramientas, estado, creado_en, firmado_en,
+          firma_empleado, firma_responsable)
+        VALUES (?, 'ENTREGA', 'Empleado sintético', ?, 'firmado', '2020-02-01', '2020-02-01',
+          'sintetica.png', 'sintetica.png')
+      `);
+      base.transaction(() => {
+        for (let i = 1; i <= total; i++) {
+          insertar.run('VOLUMEN-' + i, '[{"id":1,"descripcion":"Martillo sintético"}]');
+        }
+      })();
+    } finally {
+      base.close();
+    }
+    const excel = await pedir('/api/export.xlsx', { signal: AbortSignal.timeout(60_000) });
+    assert.equal(excel.status, 200, excel.ok ? '' : await excel.text());
+    const libro = new Excel.Workbook();
+    await libro.xlsx.load(Buffer.from(await excel.arrayBuffer()));
+    const registro = libro.getWorksheet('Registro de Firmas');
+    assert.equal(registro.getCell('A5').value, 'VOLUMEN-1');
+    assert.equal(registro.getCell('A4404').value, 'VOLUMEN-4400');
+    assert.equal(registro.getImages().length, total * 2);
+    assert.ok(registro.sheetProtection.sheet);
+    assert.equal(libro.getWorksheet('Informe Diario').getCell('A5').value, total);
+  }, '', '', true);
+});
+
+test('El panel admite un WebView sin AbortSignal.timeout y espera el cuerpo del historial', async (t) => {
+  const datos = await fs.mkdtemp(path.join(os.tmpdir(), 'firmas-webview-'));
+  t.after(() => fs.rm(datos, { recursive: true, force: true }));
+  await conServidor(datos, async (pedir) => {
+    const html = await (await pedir('/registros')).text();
+    const script = html.split('// ---------------------------------------------------------------- carga')[1].split('</script>')[0];
+    const estado = { textContent: '' };
+    let esperaActiva = false;
+    let pintado = false;
+    let peticiones = 0;
+    let entregarCuerpo;
+    const cuerpo = new Promise((resolver) => { entregarCuerpo = resolver; });
+    const contexto = {
+      $: () => estado,
+      AbortController,
+      AbortSignal: {},
+      avisar: (aviso) => { estado.textContent = aviso; },
+      fetch: async () => {
+        peticiones++;
+        return { ok: true, status: 200, headers: new Headers(), json: () => cuerpo };
+      },
+      operacionWeb: true,
+      ultimoHistorial: null,
+      pintar: () => { pintado = true; },
+      escucharMovimientos() {},
+      document: { addEventListener() {} },
+      setInterval() {},
+      setTimeout: () => { esperaActiva = true; return 1; },
+      clearTimeout: () => { esperaActiva = false; },
+    };
+    runInNewContext(script.replace(/^cargar\(\);$/m, 'globalThis.inicial = cargar();'), contexto);
+    await new Promise(setImmediate);
+    assert.equal(peticiones, 1);
+    assert.equal(esperaActiva, false);
+    assert.equal(pintado, false);
+    entregarCuerpo({ grupos: [], sueltas: [] });
+    await contexto.inicial;
+    assert.equal(pintado, true);
+    assert.equal(estado.textContent, '');
+    contexto.fetch = async () => { throw new Error('Fallo sintético'); };
+    await runInNewContext('cargar()', contexto);
+    assert.equal(estado.textContent, 'No se pudo consultar el historial.');
   });
 });

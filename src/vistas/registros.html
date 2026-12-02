@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Registros · Control de Herramientas</title>
+<title>Registros — Control de Herramientas</title>
 <link rel="stylesheet" href="/css/app.css">
 <style>
   .envoltura { max-width: 1000px; }
@@ -253,15 +253,15 @@
   .lupa img { display: block; width: 100%; max-height: 60vh; object-fit: contain; padding: 18px; }
 </style>
 </head>
-<body>
+<body data-operacion-web="OPERACION_WEB">
 
 <div class="barra">
   <h1>Control de Herramientas</h1>
   <span class="sep"></span>
-  <a class="oculto" data-operacion href="/rapida">Recepci&oacute;n r&aacute;pida por entrega diaria</a>
-  <a class="oculto" data-operacion href="/detallada">Recepci&oacute;n detallada por herramienta asignada</a>
+  <a class="CLASE_OPERACION" data-operacion href="/rapida">Recepci&oacute;n r&aacute;pida por entrega diaria</a>
+  <a class="CLASE_OPERACION" data-operacion href="/detallada">Recepci&oacute;n detallada por herramienta asignada</a>
   <a href="/registros" class="activo">Registros</a>
-  <a class="oculto" data-operacion href="/firmar" target="_blank">Pantalla de firma &#8599;</a>
+  <a class="CLASE_OPERACION" data-operacion href="/firmar" target="_blank">Pantalla de firma &#8599;</a>
 </div>
 
 <div class="envoltura">
@@ -280,6 +280,7 @@
     <button type="button" data-modo="rapida">Recepciones r&aacute;pidas por entrega diaria <span class="cuenta" id="cuentaRapida">0</span></button>
     <button type="button" data-modo="detallada">Recepciones detalladas por herramienta asignada <span class="cuenta" id="cuentaDetallada">0</span></button>
   </div>
+  <p id="estadoHistorial" role="status">Cargando historial…</p>
   <div id="panel"></div>
 </div>
 
@@ -305,7 +306,7 @@ const $ = (s) => document.querySelector(s);
 let abierto = null;      // id de la entrega abierta, o null si se ve la lista
 let gestionando = null;  // id de la entrega cuya devolución o cambio se está armando
 let gestionModo = 'devolucion';  // 'devolucion' | 'cambio' (el cambio, solo en detalladas)
-let operacionWeb = false;
+const operacionWeb = document.body.getAttribute('data-operacion-web') === 'true';
 let ultimoHistorial = { grupos: [], sueltas: [] };
 
 /**
@@ -434,7 +435,7 @@ function medirTinta(img) {
  * Encuadra la firma dentro de su marco.
  *
  * El PNG original se queda como está: solo se desplaza y se escala con CSS. Nada
- * de volcar el recorte a un data URL · doce firmas en base64 dentro del DOM lo
+ * de volcar el recorte a un data URL — doce firmas en base64 dentro del DOM lo
  * dejan pesando medio megabyte, y la imagen ya está en la caché del navegador.
  */
 function encuadrar(img) {
@@ -759,7 +760,7 @@ function enviarCambio() {
 // ---------------------------------------------------------------- firmas
 
 function firma(url, quien, nombre) {
-  const titulo = quien + (nombre ? ' · ' + nombre : '');
+  const titulo = quien + (nombre ? ' — ' + nombre : '');
   if (!url) {
     return '<figure class="firma falta"><div>Sin firma</div>' +
            '<figcaption>' + escapar(titulo) + '</figcaption></figure>';
@@ -1006,35 +1007,40 @@ function pintar() {
 // ---------------------------------------------------------------- carga
 
 let cargando = false;
-let escucharOperacion = false;
-let ultimaRespuesta = null;
+let versionHistorial = null;
 
 async function cargar() {
   if (cargando) return;
   cargando = true;
+  const controlador = new AbortController();
+  // Una vez recibidas las cabeceras, permitir que termine la descarga.
+  const espera = setTimeout(() => controlador.abort(), 30000);
+  const estado = $('#estadoHistorial');
   try {
     const respuesta = await fetch('/api/historial?completo=1', {
       cache: 'no-store',
-      signal: AbortSignal.timeout(10000),
+      headers: versionHistorial ? { 'If-None-Match': versionHistorial } : {},
+      signal: controlador.signal,
     });
-    if (!respuesta.ok) throw new Error('No se pudo consultar el historial');
-    const contenido = await respuesta.text();
-    if (contenido === ultimaRespuesta) return;
-    ultimoHistorial = JSON.parse(contenido);
-    ultimaRespuesta = contenido;
-    operacionWeb = ultimoHistorial.operacionWeb;
-    document.querySelectorAll('[data-operacion]').forEach((enlace) => {
-      enlace.classList.toggle('oculto', !operacionWeb);
-    });
-    if (operacionWeb && !escucharOperacion) {
-      escucharOperacion = true;
-      escucharMovimientos({ alActivo: cargar, alFirmado: cargar });
+    clearTimeout(espera);
+    if (respuesta.status === 304) {
+      estado.textContent = '';
+      return;
     }
+    if (respuesta.status === 401) {
+      estado.textContent = 'Sesión caducada. Vuelva a entrar.';
+      return;
+    }
+    if (!respuesta.ok) throw new Error('No se pudo consultar el historial');
+    ultimoHistorial = await respuesta.json();
+    versionHistorial = respuesta.headers.get('ETag');
+    estado.textContent = '';
     pintar();
     pintarPendientes();
   } catch {
-    avisar('No se pudo consultar el historial.', 'error');
+    estado.textContent = 'No se pudo consultar el historial.';
   } finally {
+    clearTimeout(espera);
     cargando = false;
   }
 }
@@ -1045,11 +1051,12 @@ function pintarPendientes() {
   const detalle = lista.map((g) => escapar(g.entrega.empleado) + ' (' + g.pendientes.length + ')').join(', ');
   $('#pendientes').innerHTML = piezas
     ? '<div class="pendiente-aviso">Sin devolver: ' + piezas +
-      (piezas === 1 ? ' herramienta. ' : ' herramientas. ') + detalle + '</div>'
+      (piezas === 1 ? ' herramienta' : ' herramientas') + ' — ' + detalle + '</div>'
     : '';
 }
 
 cargar();
+if (operacionWeb) escucharMovimientos({ alActivo: cargar, alFirmado: cargar });
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) cargar();
 });

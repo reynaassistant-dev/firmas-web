@@ -1,10 +1,16 @@
 'use strict';
 
-const path = require('path');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const { createReadStream, readFileSync } = require('node:fs');
+const { mkdtemp, rm } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const { pipeline } = require('node:stream/promises');
+const { Worker } = require('node:worker_threads');
+const compression = require('compression');
 const express = require('express');
 const store = require('./src/db');
 const auth = require('./src/auth');
-const { construirLibro } = require('./src/excel');
 const { construirPdf } = require('./src/pdf');
 
 const app = express();
@@ -23,26 +29,17 @@ app.use(express.json({ limit: '8mb' }));      // las firmas viajan como data URL
 auth.instalar(app);
 
 app.get('/', (req, res) => res.redirect('/registros'));
-app.get('/rapida', (req, res) => {
-  if (!operacionWeb) return res.sendStatus(404);
-  res.sendFile(path.join(publico, 'index.html'));
-});
-app.use((req, res, next) => {
-  if (!operacionWeb) {
-    // express.static decodifica y normaliza la ruta antes de buscar el HTML.
-    let archivo;
-    try {
-      archivo = path.posix.normalize(decodeURIComponent(req.path)).replace(/\/+$/, '');
-    } catch {
-      return res.sendStatus(400);
-    }
-    if (/^\/(?:index\.html|detallada(?:\.html)?|firmar(?:\.html)?)$/i.test(archivo)) {
-      return res.sendStatus(404);
-    }
-  }
-  next();
-});
-app.use(express.static(publico, { extensions: ['html'], index: false }));
+const vistas = path.join(__dirname, 'src', 'vistas');
+const panel = readFileSync(path.join(vistas, 'registros.html'), 'utf8')
+  .replace('="OPERACION_WEB"', `="${operacionWeb}"`)
+  .replaceAll('="CLASE_OPERACION"', operacionWeb ? '=""' : '="oculto"');
+app.get(['/registros', '/registros.html'], (req, res) => res.type('html').send(panel));
+if (operacionWeb) {
+  app.get(['/rapida', '/index', '/index.html'], (req, res) => res.sendFile(path.join(vistas, 'index.html')));
+  app.get(['/detallada', '/detallada.html'], (req, res) => res.sendFile(path.join(vistas, 'detallada.html')));
+  app.get(['/firmar', '/firmar.html'], (req, res) => res.sendFile(path.join(vistas, 'firmar.html')));
+}
+app.use(express.static(publico, { index: false }));
 app.use('/firmas', express.static(store.FIRMAS_DIR));
 
 // ------------------------------------------------------- avisos en vivo (SSE)
@@ -96,8 +93,15 @@ app.get('/api/activo', soloOperacionWeb, (req, res) => res.json(store.activo()))
 app.get('/api/movimientos', (req, res) => res.json(store.listar()));
 
 // El panel pide todos los grupos. La consulta sin parámetros conserva su límite.
-app.get('/api/historial', (req, res) => {
+const inicioHistorial = randomUUID();
+const cambiosLocales = store.db.prepare('SELECT total_changes()').pluck();
+const cambiosExternos = store.db.prepare('PRAGMA data_version').pluck();
+app.get('/api/historial', compression(), (req, res) => {
   if (req.query.completo === '1') {
+    const version = `W/"${inicioHistorial}-${cambiosLocales.get()}-${cambiosExternos.get()}"`;
+    res.set({ ETag: version, 'Cache-Control': 'private, no-store' });
+    res.vary('Accept-Encoding');
+    if (req.get('If-None-Match') === version) return res.status(304).end();
     return res.json({ ...store.historial(-1), operacionWeb });
   }
   res.json(store.historial());
@@ -172,20 +176,57 @@ app.get(
   })
 );
 
-app.get(
-  '/api/export.xlsx',
-  manejar(async (req, res) => {
-    // Dos vistas del mismo historico: la lista plana llena la hoja de firmas y los
-    // grupos, la del informe, que necesita saber que herramienta volvio y cual no.
-    const firmados = store.listar(-1).filter((m) => m.estado === 'firmado').reverse();
-    const libro = await construirLibro(firmados, store.historial(-1).grupos);
+const datosExcel = store.db.transaction(() => ({
+  firmados: store.listar(-1).filter((m) => m.estado === 'firmado').reverse(),
+  grupos: store.historial(-1).grupos,
+}));
+
+let exportando = false;
+app.get('/api/export.xlsx', async (req, res) => {
+  if (exportando) return res.status(503).json({ error: 'Ya se está exportando un Excel. Intente de nuevo.' });
+  exportando = true;
+  let carpeta;
+  let hilo;
+  const cancelar = () => {
+    if (hilo) void hilo.terminate().catch(console.error);
+  };
+  res.once('close', cancelar);
+  try {
+    carpeta = await mkdtemp(path.join(tmpdir(), 'firmas-exportacion-'));
+    if (res.destroyed) return;
+    const archivo = path.join(carpeta, 'registro.xlsx');
+    hilo = new Worker(require.resolve('./src/exportar-excel'), {
+      workerData: { ...datosExcel(), firmasDir: store.FIRMAS_DIR, archivo },
+    });
+    await new Promise((resolver, rechazar) => {
+      hilo.once('error', rechazar);
+      hilo.once('exit', (codigo) => {
+        if (codigo === 0) resolver();
+        else rechazar(new Error('No se pudo generar el Excel'));
+      });
+    });
+    hilo = null;
+    if (res.destroyed) return;
     const hoy = new Date().toISOString().slice(0, 10);
-    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', `attachment; filename="Registro_Firmas_${hoy}.xlsx"`);
-    await libro.xlsx.write(res);
-    res.end();
-  })
-);
+    res.type('xlsx').attachment(`Registro_Firmas_${hoy}.xlsx`);
+    await pipeline(createReadStream(archivo), res);
+  } catch (err) {
+    if (!res.destroyed && !res.headersSent) {
+      console.error(err);
+      res.status(500).json({ error: 'No se pudo exportar el Excel' });
+    }
+  } finally {
+    res.removeListener('close', cancelar);
+    try {
+      if (hilo) await hilo.terminate();
+      if (carpeta) await rm(carpeta, { recursive: true, force: true });
+    } catch (err) {
+      console.error(err);
+    } finally {
+      exportando = false;
+    }
+  }
+});
 
 // El texto por defecto, para que la entrega detallada pueda partir de el en vez de
 // llevar una copia escrita en el HTML.

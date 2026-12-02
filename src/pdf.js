@@ -99,7 +99,7 @@ function construirPdf(grupo, res) {
     doc.font('Helvetica').fontSize(7.5).fillColor(TENUE);
     doc.text(rotulo.toUpperCase(), x, yy, { width: ancho, lineBreak: false });
     doc.font('Helvetica-Bold').fontSize(10.5).fillColor(TINTA);
-    doc.text(valor || 'Sin dato', x, yy + 10, { width: ancho, lineBreak: false });
+    doc.text(valor || '—', x, yy + 10, { width: ancho, lineBreak: false });
     doc.x = MARGEN;
     return yy + 25;
   }
@@ -133,9 +133,9 @@ function construirPdf(grupo, res) {
     yy = reservar(yy, ALTO_FIRMA + 18);
     const ancho = (util - 18) / 2;
     firma(mov.firma_empleado, MARGEN, yy, ancho,
-      'Firma del empleado' + (mov.empleado ? ' · ' + mov.empleado : ''));
+      'Firma del empleado' + (mov.empleado ? ' — ' + mov.empleado : ''));
     return firma(mov.firma_responsable, MARGEN + ancho + 18, yy, ancho,
-      'Firma del almacenista' + (mov.responsable ? ' · ' + mov.responsable : ''));
+      'Firma del almacenista' + (mov.responsable ? ' — ' + mov.responsable : ''));
   }
 
   /**
@@ -188,7 +188,7 @@ function construirPdf(grupo, res) {
 
     doc.x = MARGEN;
     const nota = [h.llegoEn ? 'entró en ' + h.llegoEn : '', h.observaciones || '']
-      .filter(Boolean).join('  ·  ');
+      .filter(Boolean).join('  —  ');
     if (!nota) return yy + ALTO_LINEA;
 
     doc.font('Helvetica-Oblique').fontSize(8).fillColor(TENUE);
@@ -263,7 +263,7 @@ function construirPdf(grupo, res) {
     const devuelve = d.herramientas.filter((h) => h.sentido === 'devuelve');
     const recibe = d.herramientas.filter((h) => h.sentido === 'recibe');
     const lineas = [
-      ['Devuelve', devuelve, (h) => (h.estado ? `  ·  regresa ${h.estado}` : '')],
+      ['Devuelve', devuelve, (h) => (h.estado ? `  —  regresa ${h.estado}` : '')],
       ['Recibe', recibe, (h) => (h.estado ? `  (${h.estado})` : '')],
     ];
 
@@ -333,7 +333,7 @@ function construirPdf(grupo, res) {
     for (const h of d.herramientas) {
       y = reservar(y, ALTO_LINEA);
       doc.font('Helvetica').fontSize(9.5).fillColor(TINTA);
-      doc.text(`${h.cantidad || 1} × ${h.descripcion}` + (h.estado ? `  ·  regresa ${h.estado}` : ''),
+      doc.text(`${h.cantidad || 1} × ${h.descripcion}` + (h.estado ? `  —  regresa ${h.estado}` : ''),
         MARGEN + 16, y, { width: util - 16, lineBreak: false });
       doc.x = MARGEN;
       y += ALTO_LINEA;
@@ -357,7 +357,7 @@ function construirPdf(grupo, res) {
   doc.page.margins.bottom = 0;
   doc.font('Helvetica').fontSize(7.5).fillColor(TENUE);
   doc.text('Generado el ' + fecha(new Date().toISOString()) +
-    '  ·  Las firmas se capturaron en tablet y se conservan en el sistema.',
+    '  —  Las firmas se capturaron en tablet y se conservan en el sistema.',
     MARGEN, doc.page.height - MARGEN + 4, { width: util, align: 'center', lineBreak: false });
   doc.page.margins.bottom = margenAbajo;
 

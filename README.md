@@ -15,10 +15,11 @@ teclado nunca aparece**.
 | `/registros` | Almacenista (PC) | Histórico agrupado por entrega, con las firmas, en dos pestañas (*Recepciones rápidas por entrega diaria* / *Recepciones detalladas por herramienta asignada*), Excel desde la lista y PDF desde el detalle |
 
 La ruta `/` redirige a `/registros`. La operación web sigue disponible por defecto.
-`RETIRAR_OPERACION_WEB=1`, en el entorno del proceso Node, retira los formularios web,
+`RETIRAR_OPERACION_WEB=1`, en el entorno de Compose o del proceso Node, retira los formularios web,
 la pantalla de firma y Gestionar recepción, incluidos los accesos directos a los HTML.
 También cierra las rutas operativas actuales de la API. El corte de #18 debe coordinar
 el acceso operativo de Android con la autorización de #13 antes de activar la opción.
+Antes del corte, resuelva cualquier movimiento que siga esperando firma.
 
 El envío a la tablet es instantáneo (Server-Sent Events); no hay que refrescar nada.
 Solo puede haber **un movimiento activo a la vez**: enviar uno nuevo cancela el anterior.

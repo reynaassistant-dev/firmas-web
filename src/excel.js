@@ -3,7 +3,6 @@
 const fs = require('fs');
 const path = require('path');
 const ExcelJS = require('exceljs');
-const { FIRMAS_DIR } = require('./db');
 
 const AZUL = 'FF1F4E78';
 const AZUL_CLARO = 'FFD9E1F2';
@@ -20,7 +19,7 @@ const EMU_POR_PIXEL = 9525;   // la unidad en la que Excel ancla los dibujos
 function lineaHerramienta(h) {
   return `${h.cantidad || 1} x ${h.descripcion}` +
     (h.estado ? ` (${h.estado})` : '') +
-    (h.observaciones ? ` · ${h.observaciones}` : '');
+    (h.observaciones ? ` — ${h.observaciones}` : '');
 }
 
 const TIPO_VISIBLE = { ENTREGA: 'RECEPCIÓN', DEVOLUCION: 'DEVOLUCIÓN', CAMBIO: 'CAMBIO' };
@@ -57,7 +56,7 @@ function fecha(iso) {
  * Genera el registro en el mismo formato de la hoja "Control Diario",
  * con las firmas incrustadas como imagen dentro de la celda.
  */
-async function construirLibro(movimientos, grupos = []) {
+async function construirLibro(movimientos, grupos, firmasDir) {
   const wb = new ExcelJS.Workbook();
   wb.creator = 'Pantalla de firma de herramientas';
   wb.created = new Date();
@@ -84,7 +83,7 @@ async function construirLibro(movimientos, grupos = []) {
 
   ws.mergeCells('A1:L2');
   const titulo = ws.getCell('A1');
-  titulo.value = 'REGISTRO DE RECEPCIÓN Y DEVOLUCIÓN DE HERRAMIENTAS · FIRMAS DIGITALES';
+  titulo.value = 'REGISTRO DE RECEPCIÓN Y DEVOLUCIÓN DE HERRAMIENTAS — FIRMAS DIGITALES';
   titulo.font = { bold: true, size: 16, color: { argb: AZUL } };
   titulo.alignment = { horizontal: 'center', vertical: 'middle' };
   // Con la hoja protegida toda celda nace bloqueada; se desbloquean para que el
@@ -141,8 +140,8 @@ async function construirLibro(movimientos, grupos = []) {
       fila.getCell(col).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: GRIS } };
     }
 
-    incrustarFirma(wb, ws, m.firma_empleado, colFirmaEmpleado - 1, n - 1, ALTO_FILA);
-    incrustarFirma(wb, ws, m.firma_responsable, colFirmaResponsable - 1, n - 1, ALTO_FILA);
+    incrustarFirma(wb, ws, firmasDir, m.firma_empleado, colFirmaEmpleado - 1, n - 1, ALTO_FILA);
+    incrustarFirma(wb, ws, firmasDir, m.firma_responsable, colFirmaResponsable - 1, n - 1, ALTO_FILA);
     n += 1;
   }
 
@@ -260,12 +259,12 @@ function agregarInformeDiario(wb, grupos) {
 
   // ----------------------------------------------------------- los dos bloques
   bloque(ws, 'A', 'D', ROJO,
-    'EMPLEADOS CON HERRAMIENTAS PENDIENTES (NO DEVOLVIERON)',
+    '⚠️ EMPLEADOS CON HERRAMIENTAS PENDIENTES (NO DEVOLVIERON)',
     ['Fecha', 'Empleado', 'Herramienta', 'Hora salida'],
     pendientes, 'Ninguna herramienta pendiente de devolución.');
 
   bloque(ws, 'F', 'I', VERDE,
-    'EMPLEADOS QUE YA DEVOLVIERON LA HERRAMIENTA',
+    '✅ EMPLEADOS QUE YA DEVOLVIERON LA HERRAMIENTA',
     ['Fecha', 'Empleado', 'Herramienta', 'Devuelta el'],
     devueltas, 'Todavía no hay devoluciones firmadas.');
 
@@ -361,9 +360,9 @@ function anchoAPixeles(caracteres) {
  * llegara el lienzo entero, la firma volveria a ser un garabato pequeno rodeado
  * de transparencia por mucho que el anclaje sea correcto.
  */
-function incrustarFirma(wb, ws, archivo, colBase0, filaBase0, altoFilaPt) {
+function incrustarFirma(wb, ws, firmasDir, archivo, colBase0, filaBase0, altoFilaPt) {
   if (!archivo) return;
-  const ruta = path.join(FIRMAS_DIR, archivo);
+  const ruta = path.join(firmasDir, archivo);
   if (!fs.existsSync(ruta)) return;
 
   const anchoCelda = anchoAPixeles(ws.getColumn(colBase0 + 1).width);
