@@ -3,6 +3,7 @@ package co.firmas.app
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -48,6 +50,14 @@ class Principal : ComponentActivity() {
             var credencial by remember { mutableStateOf("") }
             var probando by remember { mutableStateOf(false) }
             var error by remember { mutableStateOf<String?>(null) }
+            var autorizarCambio by rememberSaveable { mutableStateOf(false) }
+            var confirmarCambio by rememberSaveable { mutableStateOf(false) }
+            BackHandler {
+                if (!probando) {
+                    if (ajustes && modelo.estaConectado()) ajustes = false
+                    else moveTaskToBack(true)
+                }
+            }
             val alcance = rememberCoroutineScope()
             MaterialTheme {
                 Surface(Modifier.fillMaxSize()) {
@@ -70,6 +80,11 @@ class Principal : ComponentActivity() {
                                 singleLine = true, enabled = !probando, modifier = Modifier.fillMaxWidth(),
                             )
                             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                            if (preferencias.getBoolean("envio_incierto", false) && !autorizarCambio) {
+                                TextButton(enabled = !probando, onClick = { confirmarCambio = true }) {
+                                    Text("Abandonar el envío y cambiar de servidor")
+                                }
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 Button(enabled = !probando && direccion.isNotBlank(), onClick = {
                                     probando = true
@@ -79,17 +94,21 @@ class Principal : ComponentActivity() {
                                             val origen = ClienteApi.validarDireccion(direccion, BuildConfig.DEBUG)
                                             val anterior = preferencias.getString("direccion", "").orEmpty()
                                             val incierto = preferencias.getBoolean("envio_incierto", false)
-                                            check(origen == anterior || (!incierto && modelo.admiteCambioDeOrigen())) {
+                                            check(origen == anterior || (incierto && autorizarCambio) ||
+                                                (!incierto && modelo.admiteCambioDeOrigen())) {
                                                 "Resuelve el turno anterior antes de cambiar de servidor."
                                             }
                                             val cliente = ClienteApi(origen, credencial.trim(), BuildConfig.DEBUG)
                                             withContext(Dispatchers.IO) { cliente.comprobarAcceso() }
-                                            check(preferencias.edit().putString("direccion", origen).commit()) {
+                                            val mismoOrigen = origen == anterior
+                                            check(preferencias.edit().putString("direccion", origen)
+                                                .putBoolean("envio_incierto", mismoOrigen && incierto).commit()) {
                                                 "No se pudo guardar la dirección del servidor."
                                             }
-                                            modelo.conectar(cliente, incierto, origen != anterior) {
+                                            modelo.conectar(cliente, mismoOrigen && incierto, !mismoOrigen) {
                                                 preferencias.edit().putBoolean("envio_incierto", it).commit()
                                             }
+                                            autorizarCambio = false
                                             direccion = origen
                                             ajustes = false
                                         } catch (fallo: CancellationException) {
@@ -109,6 +128,21 @@ class Principal : ComponentActivity() {
                                 }
                             }
                         }
+                    }
+                    if (confirmarCambio) {
+                        AlertDialog(
+                            onDismissRequest = { confirmarCambio = false },
+                            title = { Text("¿Abandonar el envío?") },
+                            text = { Text("El movimiento puede existir en el servidor anterior. Al guardar otra dirección se descartarán los borradores de ese servidor. Verifica el resultado antes de volver a registrar el movimiento.") },
+                            confirmButton = {
+                                TextButton(onClick = { autorizarCambio = true; confirmarCambio = false }) {
+                                    Text("Autorizar cambio de servidor")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { confirmarCambio = false }) { Text("Volver") }
+                            },
+                        )
                     }
                 }
             }

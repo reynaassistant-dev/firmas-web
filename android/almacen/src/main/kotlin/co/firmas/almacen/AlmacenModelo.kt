@@ -30,10 +30,19 @@ internal class Linea {
     var estado by mutableStateOf("Excelente")
     var notas by mutableStateOf("")
 
+    val vacia get() = descripcion.isBlank() && cantidad.trim() in listOf("", "1") &&
+        estado == "Excelente" && notas.isBlank()
+
     fun herramienta(sentido: String? = null) = Herramienta(
         descripcion = descripcion.trim(), cantidad = cantidad.trim().ifBlank { "1" },
         estado = estado, observaciones = notas.trim(), sentido = sentido,
     )
+}
+
+private fun List<Linea>.conDescripcion(): List<Linea> = filterNot { it.vacia }.also { lineas ->
+    require(lineas.isNotEmpty() && lineas.all { it.descripcion.isNotBlank() }) {
+        "Completa la descripción de cada herramienta y añade al menos una."
+    }
 }
 
 internal class Recepcion(private val modo: String) {
@@ -48,11 +57,11 @@ internal class Recepcion(private val modo: String) {
 
     fun alta(declaracionServidor: String?): Alta {
         require(empleado.isNotBlank()) { "Escribe el nombre del empleado." }
-        require(lineas.all { it.descripcion.isNotBlank() }) { "Completa la descripción de cada herramienta." }
+        val herramientas = lineas.conDescripcion()
         return Alta(
             tipo = "ENTREGA", modo = modo, empleado = empleado.trim(), cedula = cedula.trim(),
             departamento = departamento.trim(), responsable = responsable.trim(), observaciones = notas.trim(),
-            herramientas = lineas.map { it.herramienta() },
+            herramientas = herramientas.map { it.herramienta() },
             codigoEmpleado = ficha.trim().takeIf { modo == "detallada" },
             declaracion = declaracion?.trim()?.takeUnless { it == declaracionServidor },
         )
@@ -82,8 +91,15 @@ internal class Gestion(val entrega: Movimiento) {
         }
         require(salidas.isNotEmpty()) { "Selecciona al menos una línea pendiente." }
         val entradas = if (cambio) {
-            require(nuevas.all { it.descripcion.isNotBlank() }) { "Completa cada herramienta nueva." }
-            nuevas.map { it.herramienta("recibe") }
+            nuevas.conDescripcion().map { linea ->
+                val herramienta = linea.herramienta("recibe")
+                val cantidad = herramienta.cantidad?.toBigDecimalOrNull()
+                    ?.let { runCatching(it::longValueExact).getOrNull() }
+                require(cantidad != null && cantidad in 1..9_007_199_254_740_991L) {
+                    "La cantidad de cada herramienta que recibe debe ser un número entero, 1 o más."
+                }
+                herramienta.copy(cantidad = cantidad.toString())
+            }
         } else emptyList()
         return Alta(
             tipo = if (cambio) "CAMBIO" else "DEVOLUCION", entregaId = entrega.id,
@@ -97,11 +113,16 @@ class AlmacenModelo : ViewModel() {
     private val red = Mutex()
     private var guardarIncertidumbre: (Boolean) -> Boolean = { true }
 
+    private var origenDelEnvio: Pantalla? = null
+    private var datosDelEnvio: Alta? = null
+    internal var candidato by mutableStateOf<Movimiento?>(null)
+        private set
+
     internal var pantalla by mutableStateOf(Pantalla.Rapida)
     internal var rapida by mutableStateOf(Recepcion("rapida"))
     internal var detallada by mutableStateOf(Recepcion("detallada"))
     internal var gestion by mutableStateOf<Gestion?>(null)
-    internal var pendientes by mutableStateOf<List<Movimiento>>(emptyList())
+    internal var pendientes by mutableStateOf<List<Movimiento>?>(null)
     internal var declaracion by mutableStateOf<String?>(null)
     internal var turno by mutableStateOf(Turno())
         private set
@@ -122,9 +143,10 @@ class AlmacenModelo : ViewModel() {
         guardarIncertidumbre = persistir
         turno = Turno(resultadoIncierto = incierto)
         if (cambiaOrigen) {
+            olvidarEnvio()
             seguimiento = null
             estadoDesconocido = false
-            pendientes = emptyList()
+            pendientes = null
             gestion = null
             declaracion = null
             rapida = Recepcion("rapida")
@@ -144,9 +166,13 @@ class AlmacenModelo : ViewModel() {
 
     private suspend fun intentarLectura(): Boolean = try {
         val cliente = checkNotNull(api)
+        val turnoAnterior = turno
         val activo = consultar { cliente.activo() }
         turno = turno.trasLectura(activo)
         errorConexion = null
+        if (turno.resultadoIncierto && candidato == null && activo != null && datosDelEnvio?.coincideCon(activo) == true) {
+            candidato = activo
+        }
         val previo = seguimiento
         if (previo != null && previo.estado == "esperando" && previo.id != activo?.id) {
             try {
@@ -159,7 +185,21 @@ class AlmacenModelo : ViewModel() {
                 estadoDesconocido = true
             }
         }
-        if (previo == null && activo != null) seguimiento = activo
+        if (!turno.resultadoIncierto && activo != null && previo == null) {
+            seguimiento = activo
+            estadoDesconocido = false
+        }
+        if (pantalla == Pantalla.Gestion && gestion == null &&
+            (turnoAnterior.activo?.id != activo?.id || !turnoAnterior.comprobado)
+        ) {
+            try {
+                cargarPendientes(cliente)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                aviso = mensaje(error)
+            }
+        }
         true
     } catch (error: CancellationException) {
         throw error
@@ -172,9 +212,14 @@ class AlmacenModelo : ViewModel() {
     internal fun cargar() = operacion { cliente ->
         when (pantalla) {
             Pantalla.Detallada -> declaracion = consultar { cliente.declaracion() }
-            Pantalla.Gestion -> pendientes = consultar { cliente.pendientes() }
+            Pantalla.Gestion -> cargarPendientes(cliente)
             Pantalla.Rapida -> Unit
         }
+    }
+
+    private suspend fun cargarPendientes(cliente: ClienteApi) {
+        pendientes = null
+        pendientes = consultar { cliente.pendientes() }
     }
 
     internal fun enviar() {
@@ -193,25 +238,25 @@ class AlmacenModelo : ViewModel() {
         operacion { cliente ->
             if (!intentarLectura() || !turno.permiteAlta) return@operacion
             check(guardarIncertidumbre(true)) { "No se pudo guardar el estado del envío." }
-            try {
-                val creado = consultar { cliente.alta(datos) }
-                turno = turno.trasLectura(creado)
-                seguimiento = creado
-                estadoDesconocido = false
-                when (origen) {
-                    Pantalla.Rapida -> rapida = Recepcion("rapida")
-                    Pantalla.Detallada -> detallada = Recepcion("detallada")
-                    Pantalla.Gestion -> { gestion = null; pendientes = emptyList() }
-                }
-                guardarIncertidumbre(false)
+            origenDelEnvio = origen
+            datosDelEnvio = datos
+            turno = turno.copy(resultadoIncierto = true)
+            val creado = try {
+                consultar { cliente.alta(datos) }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
                 turno = turno.trasFalloAlta(error)
-                if (!turno.resultadoIncierto) guardarIncertidumbre(false)
+                if (!turno.resultadoIncierto) {
+                    if (guardarIncertidumbre(false)) olvidarEnvio()
+                    else turno = turno.copy(resultadoIncierto = true)
+                }
                 intentarLectura()
                 throw error
             }
+            turno = turno.trasLectura(creado)
+            registrarEnvio(creado)
+            if (origen == Pantalla.Gestion) cargarPendientes(cliente)
         }
     }
 
@@ -232,10 +277,46 @@ class AlmacenModelo : ViewModel() {
         }
     }
 
-    internal fun permitirRepetir() {
-        if (turno.comprobado && turno.activo == null && guardarIncertidumbre(false)) {
-            turno = turno.permitirRepetir()
+    internal fun confirmarRegistrado(id: Long) = operacion { cliente ->
+        check(turno.resultadoIncierto) { "El envío ya se resolvió." }
+        val movimiento = turno.activo?.takeIf { turno.comprobado && it.id == id }
+            ?: consultar { cliente.estado(id) }
+            ?: error("No se encontró ese movimiento. Comprueba el identificador.")
+        val gestionEnviada = origenDelEnvio == Pantalla.Gestion
+        registrarEnvio(movimiento)
+        if (gestionEnviada) cargarPendientes(cliente)
+    }
+
+    private fun registrarEnvio(movimiento: Movimiento) {
+        when (origenDelEnvio) {
+            Pantalla.Rapida -> rapida = Recepcion("rapida")
+            Pantalla.Detallada -> detallada = Recepcion("detallada")
+            Pantalla.Gestion -> { gestion = null; pendientes = null }
+            null -> Unit
         }
+        seguimiento = movimiento
+        estadoDesconocido = false
+        candidato = movimiento
+        check(guardarIncertidumbre(false)) { "No se pudo guardar la confirmación del envío." }
+        turno = turno.permitirRepetir()
+        olvidarEnvio()
+    }
+
+    internal val permiteConfirmarAusencia get() =
+        !ocupado && turno.resultadoIncierto && turno.comprobado && turno.activo == null && candidato == null
+
+    internal fun permitirRepetir() {
+        if (permiteConfirmarAusencia && guardarIncertidumbre(false)) {
+            turno = turno.permitirRepetir()
+            olvidarEnvio()
+            aviso = null
+        }
+    }
+
+    private fun olvidarEnvio() {
+        origenDelEnvio = null
+        datosDelEnvio = null
+        candidato = null
     }
 
     private fun operacion(accion: suspend (ClienteApi) -> Unit) {
@@ -261,5 +342,27 @@ class AlmacenModelo : ViewModel() {
     private fun mensaje(error: Exception) = when (error) {
         is ErrorApi, is IllegalStateException -> error.message ?: "No se pudo completar la operación."
         else -> "No se pudo obtener una respuesta válida del servidor."
+    }
+}
+
+// Una coincidencia sirve como propuesta. El operador confirma el registro.
+private fun Alta.coincideCon(movimiento: Movimiento): Boolean {
+    if (tipo != movimiento.tipo || entregaId != movimiento.entrega_id ||
+        responsable.orEmpty() != movimiento.responsable.orEmpty() ||
+        observaciones.orEmpty() != movimiento.observaciones.orEmpty()
+    ) return false
+    if (tipo == "ENTREGA" && (modo != movimiento.modo || empleado != movimiento.empleado ||
+            cedula.orEmpty() != movimiento.cedula.orEmpty() ||
+            departamento.orEmpty() != movimiento.departamento.orEmpty() ||
+            codigoEmpleado.orEmpty() != movimiento.codigo_empleado.orEmpty() ||
+            (declaracion?.isNotBlank() == true && declaracion != movimiento.declaracion))
+    ) return false
+
+    val recibidas = movimiento.herramientas.orEmpty()
+    return recibidas.size == herramientas.size && herramientas.zip(recibidas).all { (enviada, recibida) ->
+        enviada.sentido == recibida.sentido && enviada.estado == recibida.estado &&
+            enviada.observaciones.orEmpty() == recibida.observaciones.orEmpty() &&
+            if (enviada.id != null) enviada.id == recibida.id
+            else enviada.descripcion == recibida.descripcion && enviada.cantidad == recibida.cantidad
     }
 }
