@@ -3,6 +3,7 @@ package co.firmas.almacen
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -54,8 +55,23 @@ fun Almacen(modelo: AlmacenModelo, abrirAjustes: () -> Unit) {
             val red = contexto.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             val reconexion = Channel<Unit>(Channel.CONFLATED)
             val callback = object : ConnectivityManager.NetworkCallback() {
+                private var redValidada: Network? = null
+
                 override fun onAvailable(network: Network) {
                     reconexion.trySend(Unit)
+                }
+
+                override fun onCapabilitiesChanged(network: Network, capacidades: NetworkCapabilities) {
+                    if (capacidades.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                        if (redValidada != network) reconexion.trySend(Unit)
+                        redValidada = network
+                    } else if (redValidada == network) {
+                        redValidada = null
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    if (redValidada == network) redValidada = null
                 }
             }
             red.registerDefaultNetworkCallback(callback)
